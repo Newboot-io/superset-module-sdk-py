@@ -7,6 +7,7 @@ for you, so a module can:
 - read its **secrets**,
 - **send telemetry** on its own topic,
 - **receive telemetry** from the modules the Superset links to it,
+- **send and receive camera frames** between two modules of the cluster (see [Frames](#frames)),
 - follow **twin changes**: the built-in answer to the Superset's `reload` command,
 - report its **activity**: the [flow metrics](#flow-metrics) the Newboot console reads.
 
@@ -89,6 +90,7 @@ Errors, all exported from `superset_module_sdk`:
 | `SecretError` | A secret is not declared, cannot be read, or is not a string. |
 | `TwinError` | No twin is configured, or a twin fetch or its answer fails. |
 | `TelemetryError` | A telemetry message breaks the payload rules. |
+| `FrameError` | A camera frame breaks the frame rules (see `send_frame`). |
 
 No other exception escapes the public API (catch `SdkError` for all of them). No error message ever
 contains a secret's value or the content of a secret file.
@@ -111,6 +113,8 @@ Reads the module configuration from the file named by the `MODULE_CONFIG` enviro
 - `twin` (optional; `null` is the same as absent): `endpoint` (an `https` URL), `identity` and `ca`
   non-empty paths;
 - `configuration.inputs`: topics, without `+`, `#` or control characters;
+- `configuration.frameInputs` (optional): the frame topics of the modules whose `frame` route
+  reaches this one, by the same rules as `configuration.inputs`;
 - `configuration.secretFiles`: non-empty paths, each ending in `.json`.
 
 - **Raises** `UnsupportedModeError` for any other `mqtt.mode`, `ConfigError` when the file is
@@ -178,9 +182,9 @@ Starts the MQTT 5 connection over TLS to `brokerUrl` in a background thread and 
   [Security notes](#security-notes) for what that does and does not protect.
 - On every connection it subscribes, QoS 1, retain-as-published, without stored messages, to the
   module's command topic (`input/directmethod/<tenant>/<cluster>/<module>/+/+`) and to each topic in
-  `configuration.inputs`.
-- `is_connected() -> bool` is true when the client is connected **and** subscribed: it is what your
-  module's `/readyz` should answer.
+  `configuration.inputs`; and the same way but QoS 0 to each topic in `configuration.frameInputs`.
+- `is_connected() -> bool` is true when the client is connected **and** subscribed to all of them:
+  it is what your module's `/readyz` should answer.
 
 ### `metrics() -> str`
 
@@ -239,6 +243,31 @@ the payload rules of `send_telemetry` (for example nested values, or `"name": nu
 Handlers run on the MQTT thread; an exception in one is logged by type only (never with payload
 values) and does not stop the others.
 
+### `send_frame(*, content_type, data, timestamp=None) -> bool`
+
+Publishes one camera frame on `output/frames/<tenant>/<node>/<module>`, QoS 0, not retained: `data`
+is the MQTT payload as is, and two MQTT 5 properties go with it, the content type and a `timestamp`
+user property (the capture time, epoch milliseconds in decimal). See [Frames](#frames).
+
+- `content_type`: `image/jpeg` or `image/png` (`FRAME_CONTENT_TYPES`), exactly.
+- `data`: non-empty `bytes` (not `bytearray` or `memoryview`) of at most `MAX_FRAME_BYTES`
+  (2 MiB - 4 KiB, 2093056 bytes).
+- `timestamp`: the same rule as for telemetry; defaults to now.
+- **Returns** `True` or `False` exactly as `send_telemetry`, with the same `enqueue` counting.
+- **Raises** `FrameError` naming the invalid field (`frame data is not valid`); arguments are
+  keyword-only.
+
+### `on_frame(handler: Callable[[Frame], None]) -> None`
+
+Adds a handler for frames on the topics of `configuration.frameInputs`; several handlers run in
+registration order. `Frame` has `content_type`, `data` (bytes), `timestamp` (or `None` when the
+sender set none) and `topic`. The SDK drops, before any handler sees them: retained frames, empty
+frames and frames over `MAX_FRAME_BYTES`, frames without a content type or with one other than
+`image/jpeg` and `image/png`, and frames whose `timestamp` user property is present but not a
+timestamp (decimal digits only, no sign or leading zero, at most 2^53-1) or present more than once.
+Other user properties are ignored. Handlers run on the MQTT thread, as for `on_telemetry`; an
+exception in one is logged by type only and does not stop the others.
+
 ### `on_twin_change(handler: Callable[[ModuleTwin], None]) -> None`
 
 Adds a handler (several run in registration order) called with the freshly fetched twin when the
@@ -268,15 +297,59 @@ The client records each operation once, where it happens:
 | Operation | Counted by | Success | Error |
 | --- | --- | --- | --- |
 | `acquire` | Your module, through `client.flow` (stays 0 otherwise) | A read from the machine | A failed read or connection |
-| `receive` | The SDK | A message on an input topic (`configuration.inputs`), retained ones excepted | Never |
-| `process` | The SDK | The message is valid telemetry and every `on_telemetry` handler returned | The message is dropped (see `on_telemetry`) or a handler raised |
-| `enqueue` | The SDK | `send_telemetry` handed the message to the MQTT client | Not connected and subscribed, or the MQTT client refused it |
+| `receive` | The SDK | A message on an input or frame input topic (`configuration.inputs`, `configuration.frameInputs`), retained ones excepted | Never |
+| `process` | The SDK | The message is valid telemetry or a valid frame, and every `on_telemetry` or `on_frame` handler returned | The message is dropped (see `on_telemetry`, `on_frame`) or a handler raised |
+| `enqueue` | The SDK | `send_telemetry` or `send_frame` handed the message to the MQTT client | Not connected and subscribed, or the MQTT client refused it |
 
 Commands, `reload` included, and their replies are never counted. The series carry no other label:
 no variable id, topic, value or error. The counters start at zero when the process starts and reset
 when it restarts; the console reads rates over 2 minutes, which handle resets. A successful
 `enqueue` means the local MQTT client took the message, not that the broker or the cloud received
 it.
+
+## Frames
+
+A module can send camera frames, JPEG or PNG images, to another module of the same cluster, for
+example a camera module to an inference module.
+
+- **A `frame` route is required.** In the Superset, a `forwardsTo` route of kind `frame` from the
+  sending module to the receiving one; the Superset then lists the sender's frame topic in the
+  receiver's `configuration.frameInputs`. Without it, the broker's access rules drop the sender's
+  frames: `send_frame` still returns `True`, since it reports only the hand-off to the local MQTT
+  client.
+- **Frames never leave the cluster.** No uplink forwards them to the cloud, and a `frame` route
+  grants the receiver none of the sender's telemetry.
+- **Size limit:** `MAX_FRAME_BYTES` (2 MiB - 4 KiB, 2093056 bytes) per frame. The broker refuses
+  any packet over 2 MiB; the 4 KiB headroom holds the topic and properties.
+- **Latest only:** QoS 0, never retained. A frame sent while disconnected is dropped, not queued,
+  and a receiver that cannot keep up may miss frames: send the next one.
+- The sender publishes on `output/frames/<tenant>/<node>/<module>`, its telemetry topic's levels
+  without the trailing `/v`.
+
+```python
+import time
+
+from superset_module_sdk import Frame, FrameError, ModuleClient
+
+client = ModuleClient.from_env()
+
+
+def on_frame(frame: Frame) -> None:      # on the receiving module
+    print(frame.topic, frame.content_type, len(frame.data), frame.timestamp)
+
+
+client.on_frame(on_frame)
+client.connect()
+
+with open("frame.jpg", "rb") as file:    # on the sending module: from your camera instead
+    jpeg = file.read()
+while True:
+    try:
+        client.send_frame(content_type="image/jpeg", data=jpeg)  # stamped now
+    except FrameError as error:          # names the field: data, content type or timestamp
+        print("frame:", error)
+    time.sleep(1)
+```
 
 ## Reload behaviour
 
@@ -308,7 +381,10 @@ and sends no answer.
   which the Superset generates; the SDK only uses the module's own topics and its declared inputs.
 - The client announces a 2 MiB + 1 KiB maximum packet size to the broker on CONNECT. paho enforces
   it only after a packet has been read, so the SDK relies on the broker (trusted, reached over mutual
-  TLS) honouring it. Messages over 8 KiB are then dropped before parsing.
+  TLS) honouring it. Telemetry and commands over 8 KiB, and frames over `MAX_FRAME_BYTES`, are then
+  dropped before parsing.
+- Frames are granted by the broker's access rules only while a `frame` route connects the two
+  modules, and no uplink forwards them: they never leave the cluster.
 - Errors from your handlers are logged by type only: their messages may quote values.
 - Run your module the way the Superset does: as uid 10001, read-only root file system, no
   capabilities (see the example Dockerfile).

@@ -1,4 +1,5 @@
-"""ModuleClient: the module twin, secrets, telemetry out and in, and the reload command."""
+"""ModuleClient: the module twin, secrets, telemetry and camera frames out and in, and the reload
+command."""
 
 from __future__ import annotations
 
@@ -6,8 +7,8 @@ import logging
 import socket
 import ssl
 import threading
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, TypeVar
 
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
@@ -23,6 +24,7 @@ from ._threads import start_thread as _start_thread
 from .config import ModuleConfig
 from .errors import SdkError, SecretError, TelemetryError, TwinError
 from .flow import Flow, FlowOperation
+from .frames import Frame, frame_properties, parse_frame
 from .messages import (
     INVALID_PAYLOAD,
     RELOAD,
@@ -35,7 +37,7 @@ from .messages import (
     reply_payload,
     telemetry_payload,
 )
-from .topics import command_subscription, command_topic, telemetry_topic
+from .topics import command_subscription, command_topic, frames_topic, telemetry_topic
 from .twin import ModuleTwin, fetch_twin
 
 log = logging.getLogger("superset_module_sdk")
@@ -46,9 +48,14 @@ MAX_PACKET_BYTES = 2 * 1024 * 1024 + 1024
 # A fixed delay between connection attempts, the same in the three SDKs (paho would otherwise back
 # off up to 120 s).
 RECONNECT_AFTER_S = 5
+# Commands and telemetry inputs are QoS 1; frames are QoS 0, the latest one only.
+COMMAND_AND_INPUT_QOS = 1
+FRAME_QOS = 0
 
+FrameHandler = Callable[[Frame], None]
 TelemetryHandler = Callable[[Telemetry], None]
 TwinHandler = Callable[[ModuleTwin], None]
+_Message = TypeVar("_Message")
 
 
 class ModuleClient:
@@ -62,6 +69,7 @@ class ModuleClient:
 
     def __init__(self, config: ModuleConfig, mqtt_client: mqtt.Client | None = None) -> None:
         self.config = config
+        self._frame_handlers: list[FrameHandler] = []
         self._telemetry_handlers: list[TelemetryHandler] = []
         self._twin_handlers: list[TwinHandler] = []
         self._reloading = threading.Lock()
@@ -70,6 +78,7 @@ class ModuleClient:
         self._started = False
         self._subscribed = False
         self._telemetry_topic = telemetry_topic(config.target)
+        self._frames_topic = frames_topic(config.target)
         self._command_prefix = command_topic(config.target) + "/"
         self._tls: ssl.SSLContext | None = None
         self._twin: ModuleTwin | None = None
@@ -147,14 +156,15 @@ class ModuleClient:
             self._client.loop_start()
 
     def is_connected(self) -> bool:
-        """Connected and subscribed to the inputs and the command topic: what a module's
-        /readyz should answer."""
+        """Connected and subscribed to the inputs, the frame inputs and the command topic: what a
+        module's /readyz should answer."""
         return self._subscribed and self._client.is_connected()
 
     @property
     def flow(self) -> Flow:
-        """The flow metrics this client records: the MQTT connection, inputs received and
-        processed, telemetry enqueued. A module that reads hardware records `acquire` here."""
+        """The flow metrics this client records: the MQTT connection, inputs and frame inputs
+        received and processed, telemetry and frames enqueued. A module that reads hardware
+        records `acquire` here."""
         return self._flow
 
     def metrics(self) -> str:
@@ -181,17 +191,28 @@ class ModuleClient:
             twin_name = variable.get("name") if isinstance(variable, dict) else None
             name = twin_name if isinstance(twin_name, str) else None
         payload = telemetry_payload(variable_id, value, name, timestamp)
-        if not self.is_connected():
-            self._flow.record(operation=FlowOperation.ENQUEUE, success=False)
-            return False
-        info = self._client.publish(self._telemetry_topic, payload, qos=0, retain=False)
-        accepted = info.rc == mqtt.MQTT_ERR_SUCCESS
-        self._flow.record(operation=FlowOperation.ENQUEUE, success=accepted)
-        return accepted
+        return self._enqueue(payload=payload, properties=None, topic=self._telemetry_topic)
+
+    def send_frame(
+        self, *, content_type: str, data: bytes, timestamp: int | float | None = None
+    ) -> bool:
+        """Publish one camera frame on this module's frames topic (QoS 0, not retained), with its
+        content type and capture time (epoch ms, now when not given) as MQTT 5 properties. The
+        broker accepts it only while a `frame` route leaves this module; frames never leave the
+        cluster. Returns False when the client is not connected (also before connect()) or the
+        MQTT client refuses the publish: the frame is dropped and counted as an enqueue error.
+        Raises FrameError naming the invalid field."""
+        properties = frame_properties(content_type=content_type, data=data, timestamp=timestamp)
+        return self._enqueue(payload=data, properties=properties, topic=self._frames_topic)
 
     def on_telemetry(self, handler: TelemetryHandler) -> None:
         """Call `handler` for each message from a linked module (configuration.inputs)."""
         self._telemetry_handlers.append(handler)
+
+    def on_frame(self, handler: FrameHandler) -> None:
+        """Call `handler` for each frame from a module whose `frame` route reaches this one
+        (configuration.frameInputs)."""
+        self._frame_handlers.append(handler)
 
     def on_twin_change(self, handler: TwinHandler) -> None:
         """Call `handler` with the twin fetched again when the superset sends `reload`."""
@@ -207,6 +228,17 @@ class ModuleClient:
         self._flow.connection(False)
 
     # Callbacks -------------------------------------------------------------------------------
+
+    def _enqueue(self, *, payload: bytes | str, properties: Properties | None, topic: str) -> bool:
+        """Publish QoS 0, not retained, and count the enqueue: an error while not connected and
+        subscribed (nothing is queued) or when the MQTT client refuses the publish."""
+        if not self.is_connected():
+            self._flow.record(operation=FlowOperation.ENQUEUE, success=False)
+            return False
+        info = self._client.publish(topic, payload, qos=0, retain=False, properties=properties)
+        accepted = info.rc == mqtt.MQTT_ERR_SUCCESS
+        self._flow.record(operation=FlowOperation.ENQUEUE, success=accepted)
+        return accepted
 
     def _load_certificates(self) -> None:
         # Certificates rotate: read the files again before every connection.
@@ -246,11 +278,17 @@ class ModuleClient:
             return
         # The superset broker sends stored messages with the retain flag set, and they are
         # dropped; live ones arrive with the flag cleared. Other brokers skip stored ones.
-        options = SubscribeOptions(
-            qos=1, retainAsPublished=True, retainHandling=SubscribeOptions.RETAIN_DO_NOT_SEND
+        options, frame_options = (
+            SubscribeOptions(
+                qos=qos, retainAsPublished=True, retainHandling=SubscribeOptions.RETAIN_DO_NOT_SEND
+            )
+            for qos in (COMMAND_AND_INPUT_QOS, FRAME_QOS)
         )
         topics = [command_subscription(self.config.target), *self.config.inputs]
-        client.subscribe([(topic, options) for topic in topics])
+        client.subscribe(
+            [(topic, options) for topic in topics]
+            + [(topic, frame_options) for topic in self.config.frame_inputs]
+        )
 
     def _on_subscribe(
         self,
@@ -267,9 +305,29 @@ class ModuleClient:
 
     def _on_message(self, _client: mqtt.Client, _userdata: Any, message: mqtt.MQTTMessage) -> None:
         try:
-            self._handle(message.topic, message.payload, bool(message.retain))
+            if message.topic in self.config.frame_inputs:
+                self._handle_frame(
+                    payload=message.payload,
+                    properties=message.properties,
+                    retain=bool(message.retain),
+                    topic=message.topic,
+                )
+            else:
+                self._handle(message.topic, message.payload, bool(message.retain))
         except Exception as error:  # never let one bad message stop the MQTT loop
             log.error("message ignored: %s", type(error).__name__)
+
+    def _handle_frame(
+        self, *, payload: bytes, properties: Properties | None, retain: bool, topic: str
+    ) -> None:
+        if retain:
+            return  # a stored frame, dropped on purpose: neither received nor processed
+        self._flow.record(operation=FlowOperation.RECEIVE, success=True)
+        frame = parse_frame(payload=payload, properties=properties, retain=retain, topic=topic)
+        processed = frame is not None and _run_handlers(
+            handlers=self._frame_handlers, kind="frame", message=frame
+        )
+        self._flow.record(operation=FlowOperation.PROCESS, success=processed)
 
     def _handle(self, topic: str, payload: bytes, retain: bool) -> None:
         if topic in self.config.inputs:
@@ -277,14 +335,9 @@ class ModuleClient:
                 return  # a stored message, dropped on purpose: neither received nor processed
             self._flow.record(operation=FlowOperation.RECEIVE, success=True)
             telemetry = parse_telemetry(topic, payload, retain)
-            processed = telemetry is not None
-            if telemetry is not None:
-                for handler in list(self._telemetry_handlers):
-                    try:
-                        handler(telemetry)
-                    except Exception as error:  # its message may hold values: type only
-                        log.error("telemetry handler failed: %s", type(error).__name__)
-                        processed = False
+            processed = telemetry is not None and _run_handlers(
+                handlers=self._telemetry_handlers, kind="telemetry", message=telemetry
+            )
             self._flow.record(operation=FlowOperation.PROCESS, success=processed)
             return
         if not topic.startswith(self._command_prefix):
@@ -323,3 +376,18 @@ class ModuleClient:
             return  # never queued for later
         body = reply_payload(command, self.config.target, answer)
         self._client.publish(command.reply_topic, body, qos=0, retain=False)
+
+
+def _run_handlers(
+    *, handlers: Sequence[Callable[[_Message], None]], kind: str, message: _Message
+) -> bool:
+    """Call every handler in registration order; one that raises is logged by error type only
+    (its message may hold values) and the others still run. True when none raised."""
+    processed = True
+    for handler in list(handlers):
+        try:
+            handler(message)
+        except Exception as error:
+            log.error("%s handler failed: %s", kind, type(error).__name__)
+            processed = False
+    return processed

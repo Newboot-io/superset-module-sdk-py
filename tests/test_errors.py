@@ -10,6 +10,7 @@ def test_every_public_error_derives_from_sdk_error() -> None:
         sdk.SecretError,
         sdk.TwinError,
         sdk.TelemetryError,
+        sdk.FrameError,
     ):
         assert issubclass(error, sdk.SdkError)
     assert issubclass(sdk.UnsupportedModeError, sdk.ConfigError)

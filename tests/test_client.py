@@ -14,13 +14,18 @@ import paho.mqtt.client as mqtt
 import pytest
 from conftest import Certs
 from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 from paho.mqtt.subscribeoptions import SubscribeOptions
 
 import superset_module_sdk.client as client_module
 from superset_module_sdk import (
+    FRAME_CONTENT_TYPES,
+    MAX_FRAME_BYTES,
     Flow,
     FlowOperation,
+    Frame,
+    FrameError,
     ModuleClient,
     ModuleConfig,
     ModuleTwin,
@@ -30,7 +35,8 @@ from superset_module_sdk import (
     TelemetryError,
     TwinError,
 )
-from superset_module_sdk.messages import Command
+from superset_module_sdk.frames import FRAME_TIMESTAMP_PROPERTY, frame_properties
+from superset_module_sdk.messages import Command, now_ms
 
 COMMANDS = "input/directmethod/tenant-a/cluster-a/my-module"
 REPLIES = "output/directmethod/tenant-a/cluster-a/my-module/res"
@@ -48,6 +54,8 @@ class FakeMqtt:
 
     def __init__(self) -> None:
         self.published: list[tuple[str, dict[str, Any], int, bool]] = []
+        # paho types no property names (ContentType, UserProperty): the properties are Any.
+        self.frames: list[tuple[str, bytes, int, bool, Any]] = []
         self.on_connect: Any = None
         self.on_connect_fail: Any = None
         self.on_disconnect: Any = None
@@ -59,8 +67,19 @@ class FakeMqtt:
         self.publish_rc: int = mqtt.MQTT_ERR_SUCCESS
         self.reconnect_delay: tuple[int, int] | None = None
 
-    def publish(self, topic: str, payload: str, qos: int, retain: bool) -> Published:
-        self.published.append((topic, json.loads(payload), qos, retain))
+    def publish(
+        self,
+        topic: str,
+        payload: str | bytes,
+        qos: int,
+        retain: bool,
+        properties: Properties | None = None,
+    ) -> Published:
+        if properties is None:  # JSON: telemetry and replies
+            self.published.append((topic, json.loads(payload), qos, retain))
+        else:  # a frame: raw bytes and their MQTT 5 properties
+            assert isinstance(payload, bytes)
+            self.frames.append((topic, payload, qos, retain, properties))
         result = Published()
         result.rc = self.publish_rc
         return result
@@ -626,3 +645,222 @@ def test_failed_connections_count_as_disconnected(
     else:
         tls_sdk._on_connect_fail(cast(mqtt.Client, fake), None)
     assert connected(tls_sdk) == "0"
+
+
+# Camera frames --------------------------------------------------------------------------------
+
+JPEG, PNG = FRAME_CONTENT_TYPES
+FRAMES = "output/frames/tenant-a/node-a/my-module"
+FRAME_INPUT = "output/frames/tenant-a/node-a/camera"
+FRAME = b"\xff\xd8\xff\xe0 a frame \xff\xd9"
+CAPTURED_MS = 1_800_000_000_000
+FRAME_QOS = 0
+COMMAND_AND_INPUT_QOS = 1
+SECRET_VALUE = "4242.5"  # what a handler's error message might quote; never logged
+GIF = "image/gif"  # an image type frames do not allow
+NOT_A_TIMESTAMP = "now"
+
+
+@pytest.fixture
+def frame_config(raw_config: dict[str, Any]) -> dict[str, Any]:
+    raw_config["configuration"]["frameInputs"] = [FRAME_INPUT]
+    return raw_config
+
+
+@pytest.fixture
+def frame_sdk(frame_config: dict[str, Any], fake: FakeMqtt) -> ModuleClient:
+    client = ModuleClient(ModuleConfig.parse(frame_config), cast(mqtt.Client, fake))
+    client._subscribed = True  # connected and subscribed, as after a CONNACK and SUBACK
+    return client
+
+
+def frame_message(
+    *,
+    payload: bytes = FRAME,
+    properties: Properties | None = None,
+    retain: bool = False,
+    topic: str = FRAME_INPUT,
+) -> mqtt.MQTTMessage:
+    """A received PUBLISH, as paho hands it to on_message."""
+    message = mqtt.MQTTMessage(topic=topic.encode())
+    message.payload = payload
+    message.retain = retain
+    message.properties = (
+        frame_properties(content_type=JPEG, data=FRAME, timestamp=CAPTURED_MS)
+        if properties is None
+        else properties
+    )
+    return message
+
+
+def deliver(sdk: ModuleClient, message: mqtt.MQTTMessage) -> None:
+    sdk._on_message(cast(mqtt.Client, None), None, message)
+
+
+def test_on_connect_subscribes_to_frame_inputs_at_qos_0(
+    frame_config: dict[str, Any], fake: FakeMqtt
+) -> None:
+    sdk = ModuleClient(ModuleConfig.parse(frame_config), cast(mqtt.Client, fake))
+    sdk._on_connect(
+        cast(mqtt.Client, fake), None, None, ReasonCode(PacketTypes.CONNACK, "Success"), None
+    )
+    [topics] = fake.subscriptions
+    assert [topic for topic, _ in topics] == [f"{COMMANDS}/+/+", INPUT, FRAME_INPUT]
+    qos = {topic: options.QoS for topic, options in topics}
+    assert qos == {
+        f"{COMMANDS}/+/+": COMMAND_AND_INPUT_QOS,
+        INPUT: COMMAND_AND_INPUT_QOS,
+        FRAME_INPUT: FRAME_QOS,
+    }
+    for _, options in topics:  # stored messages are never sent, retain as published
+        assert options.retainAsPublished
+        assert options.retainHandling == SubscribeOptions.RETAIN_DO_NOT_SEND
+
+
+@pytest.mark.parametrize("content_type", FRAME_CONTENT_TYPES)
+def test_send_frame(frame_sdk: ModuleClient, fake: FakeMqtt, content_type: str) -> None:
+    assert frame_sdk.send_frame(content_type=content_type, data=FRAME, timestamp=CAPTURED_MS)
+    [(topic, payload, qos, retain, properties)] = fake.frames
+    assert (topic, payload, qos, retain) == (FRAMES, FRAME, FRAME_QOS, False)
+    assert properties.packetType == PacketTypes.PUBLISH
+    assert properties.ContentType == content_type
+    assert properties.UserProperty == [(FRAME_TIMESTAMP_PROPERTY, str(CAPTURED_MS))]
+    assert fake.published == []  # nothing on the telemetry topic
+
+
+def test_send_frame_stamps_now_by_default(frame_sdk: ModuleClient, fake: FakeMqtt) -> None:
+    before = now_ms()
+    assert frame_sdk.send_frame(content_type=PNG, data=FRAME)
+    [(name, value)] = fake.frames[0][4].UserProperty
+    assert name == FRAME_TIMESTAMP_PROPERTY and before <= int(value) <= now_ms()
+
+
+def test_send_frame_size_boundary(frame_sdk: ModuleClient, fake: FakeMqtt) -> None:
+    assert frame_sdk.send_frame(content_type=JPEG, data=b"x" * MAX_FRAME_BYTES)
+    with pytest.raises(FrameError, match="frame data is not valid"):
+        frame_sdk.send_frame(content_type=JPEG, data=b"x" * (MAX_FRAME_BYTES + 1))
+    assert len(fake.frames) == 1
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"data": b""}, "data"),
+        ({"data": "text"}, "data"),
+        ({"content_type": GIF}, "content type"),
+        ({"timestamp": -1}, "timestamp"),
+        ({"timestamp": 1.5}, "timestamp"),
+    ],
+)
+def test_send_frame_refuses_an_invalid_frame(
+    frame_sdk: ModuleClient, fake: FakeMqtt, kwargs: dict[str, Any], field: str
+) -> None:
+    frame: dict[str, Any] = {"content_type": JPEG, "data": FRAME, **kwargs}
+    with pytest.raises(FrameError, match=f"frame {field} is not valid"):
+        frame_sdk.send_frame(**frame)
+    assert fake.frames == []
+    assert counts(frame_sdk, "enqueue") == (0, 0)  # the caller's mistake, never sent
+
+
+def test_send_frame_arguments_are_keyword_only(frame_sdk: ModuleClient) -> None:
+    with pytest.raises(TypeError):
+        frame_sdk.send_frame(JPEG, FRAME)  # type: ignore[misc]
+
+
+def test_sent_frames_count_as_enqueued(frame_sdk: ModuleClient, fake: FakeMqtt) -> None:
+    assert frame_sdk.send_frame(content_type=JPEG, data=FRAME)
+    fake.publish_rc = mqtt.MQTT_ERR_NO_CONN
+    assert not frame_sdk.send_frame(content_type=JPEG, data=FRAME)  # refused by the MQTT client
+    fake.connected = False
+    assert not frame_sdk.send_frame(content_type=JPEG, data=FRAME)  # dropped while disconnected
+    frame_sdk._subscribed = False
+    fake.connected = True
+    assert not frame_sdk.send_frame(content_type=JPEG, data=FRAME)  # before connect(): dropped
+    assert len(fake.frames) == 2  # the accepted one and the refused one; nothing queued
+    assert counts(frame_sdk, "enqueue") == (1, 3)
+    assert counts(frame_sdk, "process") == (0, 0)
+
+
+def test_frame_inputs_reach_the_frame_handler(frame_sdk: ModuleClient) -> None:
+    seen: list[Frame] = []
+    telemetry: list[Telemetry] = []
+    frame_sdk.on_frame(seen.append)
+    frame_sdk.on_telemetry(telemetry.append)
+    deliver(frame_sdk, frame_message())
+    assert seen == [Frame(content_type=JPEG, data=FRAME, timestamp=CAPTURED_MS, topic=FRAME_INPUT)]
+    assert telemetry == []
+    assert counts(frame_sdk, "receive") == (1, 0)
+    assert counts(frame_sdk, "process") == (1, 0)
+
+
+def test_telemetry_inputs_still_reach_the_telemetry_handler(frame_sdk: ModuleClient) -> None:
+    frames: list[Frame] = []
+    telemetry: list[Telemetry] = []
+    frame_sdk.on_frame(frames.append)
+    frame_sdk.on_telemetry(telemetry.append)
+    message = mqtt.MQTTMessage(topic=INPUT.encode())
+    message.payload = b'{"value": 1.5, "variableId": "v"}'
+    deliver(frame_sdk, message)
+    assert [(t.variable_id, t.value) for t in telemetry] == [("v", 1.5)]
+    assert frames == []
+
+
+def test_invalid_frames_are_processing_errors(frame_sdk: ModuleClient) -> None:
+    seen: list[Frame] = []
+    frame_sdk.on_frame(seen.append)
+    no_type = Properties(PacketTypes.PUBLISH)  # type: ignore[no-untyped-call]
+    other_type = Properties(PacketTypes.PUBLISH)  # type: ignore[no-untyped-call]
+    other_type.ContentType = GIF
+    bad_stamp = Properties(PacketTypes.PUBLISH)  # type: ignore[no-untyped-call]
+    bad_stamp.ContentType = JPEG
+    bad_stamp.UserProperty = [(FRAME_TIMESTAMP_PROPERTY, NOT_A_TIMESTAMP)]
+    for message in (
+        frame_message(properties=no_type),
+        frame_message(properties=other_type),
+        frame_message(properties=bad_stamp),
+        frame_message(payload=b""),
+        frame_message(payload=b"x" * (MAX_FRAME_BYTES + 1)),
+    ):
+        deliver(frame_sdk, message)
+    deliver(frame_sdk, frame_message(payload=b"x" * MAX_FRAME_BYTES))
+    assert [len(frame.data) for frame in seen] == [MAX_FRAME_BYTES]
+    assert counts(frame_sdk, "receive") == (6, 0)
+    assert counts(frame_sdk, "process") == (1, 5)
+
+
+def test_frame_handlers_run_in_order_and_failures_are_contained(
+    frame_sdk: ModuleClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    order: list[str] = []
+
+    def first(frame: Frame) -> None:
+        order.append("first")
+        raise RuntimeError(f"value {SECRET_VALUE} in {frame.topic}")
+
+    frame_sdk.on_frame(first)
+    frame_sdk.on_frame(lambda _frame: order.append("second"))
+    deliver(frame_sdk, frame_message())
+    assert order == ["first", "second"]
+    assert caplog.messages == ["frame handler failed: RuntimeError"]
+    assert SECRET_VALUE not in caplog.text
+    assert counts(frame_sdk, "receive") == (1, 0)
+    assert counts(frame_sdk, "process") == (0, 1)
+
+
+def test_retained_and_unknown_frames_are_dropped_uncounted(frame_sdk: ModuleClient) -> None:
+    seen: list[Frame] = []
+    frame_sdk.on_frame(seen.append)
+    deliver(frame_sdk, frame_message(retain=True))
+    deliver(frame_sdk, frame_message(topic="output/frames/tenant-a/node-a/other"))
+    assert seen == []
+    for operation in ("acquire", "receive", "process", "enqueue"):
+        assert counts(frame_sdk, operation) == (0, 0)
+
+
+def test_a_failing_frame_is_logged_and_never_stops_the_loop(
+    frame_sdk: ModuleClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    message = frame_message()
+    message.payload = cast(bytes, None)  # nothing paho would ever hand over
+    deliver(frame_sdk, message)
+    assert caplog.messages == ["message ignored: TypeError"]

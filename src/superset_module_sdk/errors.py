@@ -23,3 +23,7 @@ class TwinError(SdkError):
 
 class TelemetryError(SdkError):
     """A telemetry message is not valid and was not sent."""
+
+
+class FrameError(SdkError):
+    """A camera frame is not valid and was not sent."""

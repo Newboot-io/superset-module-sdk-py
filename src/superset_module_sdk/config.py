@@ -17,6 +17,9 @@ from .errors import ConfigError, UnsupportedModeError
 CONFIG_ENV = "MODULE_CONFIG"
 DEFAULT_CONFIG_PATH = "/etc/newboot/module.json"
 DEFAULT_MQTT_PORT = 8883
+# The configuration keys that list topics: linked modules' telemetry, and their camera frames.
+FRAME_INPUTS_KEY = "frameInputs"
+INPUTS_KEY = "inputs"
 MUTUAL_TLS = "mutual-tls"
 SECRET_SUFFIX = ".json"
 # The whole brokerUrl: scheme, a DNS name or a bracketed IPv6 literal, then an optional port.
@@ -73,6 +76,9 @@ class ModuleConfig:
     inputs: tuple[str, ...] = ()
     secret_files: tuple[str, ...] = ()
     configuration: Mapping[str, Any] = field(default_factory=dict)
+    # Last, so positional construction stays as before: the frame topics of the modules whose
+    # `frame` route reaches this one.
+    frame_inputs: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> ModuleConfig:
@@ -141,9 +147,12 @@ class ModuleConfig:
             ),
             target=target,
             twin=twin,
-            inputs=_inputs(configuration.get("inputs", [])),
+            inputs=_topics(key=INPUTS_KEY, value=configuration.get(INPUTS_KEY, [])),
             secret_files=_secret_files(configuration.get("secretFiles", [])),
             configuration=configuration,
+            frame_inputs=_topics(
+                key=FRAME_INPUTS_KEY, value=configuration.get(FRAME_INPUTS_KEY, [])
+            ),
         )
 
 
@@ -180,13 +189,15 @@ def _has_control(text: str) -> bool:
     return any(unicodedata.category(c) == "Cc" for c in text)
 
 
-def _inputs(value: object) -> tuple[str, ...]:
-    inputs = _strings(value, "configuration.inputs")
-    if any("+" in topic or "#" in topic for topic in inputs):
-        raise ConfigError("configuration.inputs must not contain + or #")
-    if any(_has_control(topic) for topic in inputs):
-        raise ConfigError("configuration.inputs must not contain control characters")
-    return inputs
+def _topics(*, key: str, value: object) -> tuple[str, ...]:
+    """The exact topics of configuration.<key>: no wildcard, no control character."""
+    what = f"configuration.{key}"
+    topics = _strings(value, what)
+    if any("+" in topic or "#" in topic for topic in topics):
+        raise ConfigError(f"{what} must not contain + or #")
+    if any(_has_control(topic) for topic in topics):
+        raise ConfigError(f"{what} must not contain control characters")
+    return topics
 
 
 def _secret_files(value: object) -> tuple[str, ...]:

@@ -213,6 +213,44 @@ def test_inputs_refuse_control_characters(raw_config: dict[str, Any], topic: str
         ModuleConfig.parse(raw_config)
 
 
+FRAME_INPUT = "output/frames/tenant-a/node-a/camera"
+TOPIC_KEYS = ("frameInputs", "inputs")
+
+
+def test_frame_inputs(raw_config: dict[str, Any]) -> None:
+    assert ModuleConfig.parse(raw_config).frame_inputs == ()  # absent: none
+    raw_config["configuration"]["frameInputs"] = [FRAME_INPUT]
+    config = ModuleConfig.parse(raw_config)
+    assert config.frame_inputs == (FRAME_INPUT,)
+    assert config.inputs == ("output/telemetry/tenant-a/node-a/sensor/v",)
+
+
+@pytest.mark.parametrize("key", TOPIC_KEYS)
+@pytest.mark.parametrize(
+    ("value", "rule"),
+    [
+        ("output/frames/a", "is not a list of strings"),
+        ([FRAME_INPUT, 3], "is not a list of strings"),
+        ([""], "is not a list of strings"),
+        ([None], "is not a list of strings"),
+        (None, "is not a list of strings"),
+        (["output/frames/+/node-a/camera"], "must not contain + or #"),
+        (["output/frames/#"], "must not contain + or #"),
+        (["output/frames/a\x00"], "must not contain control characters"),
+        (["output/\x1b[0m"], "must not contain control characters"),
+    ],
+)
+def test_topic_lists_share_their_rules(
+    raw_config: dict[str, Any], key: str, value: object, rule: str
+) -> None:
+    """configuration.inputs and configuration.frameInputs: the same rules, each error naming its
+    own key."""
+    raw_config["configuration"][key] = value
+    with pytest.raises(ConfigError) as caught:
+        ModuleConfig.parse(raw_config)
+    assert str(caught.value) == f"configuration.{key} {rule}"
+
+
 def test_twin_null_means_no_twin(raw_config: dict[str, Any]) -> None:
     raw_config["twin"] = None
     assert ModuleConfig.parse(raw_config).twin is None
