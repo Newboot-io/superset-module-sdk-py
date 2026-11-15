@@ -78,6 +78,11 @@ twin at start and a Dockerfile, is in [`examples/minimal`](examples/minimal).
 [`samples/smoother`](samples/smoother) is a module of the three-language sample pipeline: it
 averages the `temperature` a linked module sends and passes `temp_avg` and `temp_f` on.
 
+The vision inspection sample is three modules: [`samples/camera-sim`](samples/camera-sim) sends
+camera frames, [`samples/corrosion-classifier`](samples/corrosion-classifier) scores them for
+corrosion on the GPU, and [`samples/inspection-report`](samples/inspection-report) decides on
+incidents from the scores and has Gemma, on the device's GPU, explain them in a report.
+
 ## API reference
 
 Errors, all exported from `superset_module_sdk`:

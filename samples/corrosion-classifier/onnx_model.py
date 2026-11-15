@@ -1,9 +1,10 @@
-"""The baked model at run time: SigLIP's image encoder in ONNX on the CPU, and the label text
-embeddings computed when the image was built. Needs numpy, onnxruntime and Pillow (the image's
-runtime dependencies), so the unit tests use a stand-in for it."""
+"""The baked model at run time: SigLIP's image encoder in ONNX on the GPU (CPU fallback), and the
+label text embeddings computed when the image was built. Needs numpy, onnxruntime and Pillow (the
+image's runtime dependencies), so the unit tests use a stand-in for it."""
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
@@ -13,6 +14,14 @@ from dataclasses import dataclass
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
+from providers import (
+    CPU_MAX_PATH,
+    Placement,
+    cpu_threads,
+    placement,
+    plan_providers,
+    probe_gpu,
+)
 from scoring import (
     CLEAN_LABEL,
     CORRODED_LABEL,
@@ -29,7 +38,7 @@ DEFAULT_MODEL_DIR = "/opt/model"
 METADATA_FILE = "model.json"
 READ_CHUNK_BYTES = 1024 * 1024
 RGB = "RGB"
-CPU_PROVIDER = "CPUExecutionProvider"
+THIS_PROCESS = 0  # sched_getaffinity's pid for the calling process
 ORT_LOG_ERRORS_ONLY = 3  # onnxruntime severity: errors only, no per-node warnings
 
 # The keys of model.json, written by export_model.py.
@@ -54,6 +63,33 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def _container_cpu_threads() -> int:
+    """The container's CPU limit (cgroup v2), else the CPUs this process may run on."""
+    try:
+        with open(CPU_MAX_PATH, encoding="ascii") as file:
+            cpu_max: str | None = file.read()
+    except OSError:
+        cpu_max = None
+    return cpu_threads(cpu_max=cpu_max, host_cpus=len(os.sched_getaffinity(THIS_PROCESS)))
+
+
+def _session(encoder: str) -> tuple[ort.InferenceSession, Placement]:
+    """The encoder's session on the GPU when there is one, else on the CPU, and where it runs."""
+    # ONNX Runtime's process-wide logger too: errors only, like the session's.
+    ort.set_default_logger_severity(ORT_LOG_ERRORS_ONLY)
+    threads = _container_cpu_threads()
+    probe = probe_gpu(load=ctypes.CDLL)
+    plan = plan_providers(available=ort.get_available_providers(), probe=probe)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = threads
+    options.log_severity_level = ORT_LOG_ERRORS_ONLY
+    session = ort.InferenceSession(
+        encoder, provider_options=plan.options, providers=plan.providers, sess_options=options
+    )
+    where = placement(plan=plan, session_providers=session.get_providers(), threads=threads)
+    return session, where
+
+
 def pixels(image_bytes: bytes) -> np.ndarray:
     """A JPEG or PNG as the model's input: 1 x 3 x 224 x 224 float32, as SigLIP's preprocessor
     makes it. Raises Pillow's errors (OSError, DecompressionBombError) on a bad image."""
@@ -71,6 +107,7 @@ class BakedModel:
     clean: np.ndarray
     corroded: np.ndarray
     input_name: str
+    placement: Placement
     scale: float
     session: ort.InferenceSession
 
@@ -84,13 +121,12 @@ class BakedModel:
             if _sha256(encoder) != metadata[ENCODER_SHA256_KEY]:
                 raise ModelError("image encoder sha256 does not match model.json")
             embeddings = metadata[EMBEDDINGS_KEY]
-            options = ort.SessionOptions()
-            options.log_severity_level = ORT_LOG_ERRORS_ONLY
-            session = ort.InferenceSession(encoder, providers=[CPU_PROVIDER], sess_options=options)
+            session, where = _session(encoder)
             return cls(
                 clean=np.asarray(embeddings[CLEAN_LABEL], dtype=np.float32),
                 corroded=np.asarray(embeddings[CORRODED_LABEL], dtype=np.float32),
                 input_name=str(metadata[INPUT_NAME_KEY]),
+                placement=where,
                 scale=float(metadata[SCALE_KEY]),
                 session=session,
             )

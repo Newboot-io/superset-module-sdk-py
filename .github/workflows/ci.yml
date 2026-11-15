@@ -36,3 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -f samples/smoother/Dockerfile -t smoother:ci .
+      - run: docker build -f samples/camera-sim/Dockerfile -t camera-sim:ci .
+      - run: docker build -f samples/corrosion-classifier/Dockerfile -t corrosion-classifier:ci .
+      # samples/inspection-report is not built here: about 10 GB (CUDA base and model), more
+      # than a hosted runner's free disk.

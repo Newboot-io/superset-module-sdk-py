@@ -130,6 +130,12 @@ and stops it on shutdown. llama.cpp offloads as many layers to the GPU as fit (i
 without a GPU it runs on the CPU. Reports are generated one at a time with temperature 0 and at
 most 400 tokens.
 
+**VRAM.** The context is fixed (4096 tokens, one slot) and all of Gemma's layers fit on an 8 GB
+GPU, so its VRAM is fixed when the model loads and does not grow with use: **about 2.9 GiB**
+(2949 MiB measured with this image's llama.cpp and model, all layers on the GPU). Time-slicing
+does not isolate VRAM between the modules sharing a GPU; with corrosion-classifier (capped at
+1 GiB, about 0.6 GiB used) both fit in the SE100's 8 GB RTX A1000.
+
 ## Deployment
 
 The module needs the Superset's **GPU profile**: `runtimeClass` `nvidia`, one GPU, limits of 4

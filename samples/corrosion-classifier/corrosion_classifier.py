@@ -1,5 +1,5 @@
 """corrosion-classifier: receives camera frames from a linked module over newboot-mq, scores each
-one for corrosion with a zero-shot image model on the CPU, and sends the score as
+one for corrosion with a zero-shot image model on the GPU (or the CPU), and sends the score as
 `corrosion_score`, stamped with the frame's capture time."""
 
 from __future__ import annotations
@@ -144,6 +144,7 @@ def main() -> None:
         model = BakedModel.load()
     except ModelError as error:
         sys.exit(str(error))
+    log.info("model: %s", model.placement.describe())
     classifier = Classifier(client=client, scorer=model)
 
     def load_twin() -> None:
