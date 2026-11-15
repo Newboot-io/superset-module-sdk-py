@@ -1,0 +1,101 @@
+"""The CameraSim's wiring and the frame loading, with a fake client in place of the SDK's."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from typing import Any, cast
+
+import pytest
+from camera_sim import MANIFEST_FILE, CameraSim, FramesError, load_frames
+from playlist import CLEAN, CONTENT_TYPE, CORRODED, DEFAULT_FPS, FPS_FIELD, JPEG_MAGIC, MAX_FPS
+
+from superset_module_sdk import FrameError, ModuleClient
+
+CLEAN_DATA = JPEG_MAGIC + b"clean"
+CORRODED_DATA = JPEG_MAGIC + b"corroded"
+REVISION = "a" * 40
+
+
+def entry(*, data: bytes, path: str) -> dict[str, Any]:
+    return {"bytes": len(data), "path": path, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+RAW: dict[str, Any] = {
+    "dataset": {"id": "owner/dataset", "license": "CC-BY-4.0", "revision": REVISION},
+    "frames": {
+        CLEAN: [entry(data=CLEAN_DATA, path="a/c.jpg")],
+        CORRODED: [entry(data=CORRODED_DATA, path="a/r.jpg")],
+    },
+    "scenario": [{"frames": 1, "label": CLEAN}, {"frames": 1, "label": CORRODED}],
+}
+
+
+class FakeClient:
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.sent: list[tuple[str, bytes]] = []
+
+    def send_frame(self, *, content_type: str, data: bytes, timestamp: Any = None) -> bool:
+        if self.refuse:
+            raise FrameError("frame data is not valid")
+        self.sent.append((content_type, data))
+        return True
+
+
+def bake(*, directory: str, frames: dict[bytes, bytes] | None = None) -> None:
+    with open(os.path.join(directory, MANIFEST_FILE), "w", encoding="utf-8") as file:
+        json.dump(RAW, file)
+    for data in (CLEAN_DATA, CORRODED_DATA):
+        name = hashlib.sha256(data).hexdigest() + ".jpg"
+        with open(os.path.join(directory, name), "wb") as file:
+            file.write((frames or {}).get(data, data))
+
+
+def test_load_frames_checks_every_frame(tmp_path: Any) -> None:
+    bake(directory=str(tmp_path))
+    manifest, frames = load_frames(str(tmp_path))
+    assert set(frames.values()) == {CLEAN_DATA, CORRODED_DATA}
+    assert manifest.cycle == len(RAW["scenario"])
+
+
+def test_load_frames_refuses_an_altered_frame(tmp_path: Any) -> None:
+    bake(directory=str(tmp_path), frames={CLEAN_DATA: CLEAN_DATA[:-1] + b"X"})
+    with pytest.raises(FramesError):
+        load_frames(str(tmp_path))
+
+
+def test_load_frames_refuses_a_missing_manifest(tmp_path: Any) -> None:
+    with pytest.raises(FramesError):
+        load_frames(str(tmp_path))
+
+
+def camera(*, client: FakeClient, tmp_path: Any) -> CameraSim:
+    bake(directory=str(tmp_path))
+    manifest, frames = load_frames(str(tmp_path))
+    return CameraSim(client=cast(ModuleClient, client), frames=frames, manifest=manifest)
+
+
+def test_sends_the_scenario_in_order(tmp_path: Any) -> None:
+    client = FakeClient()
+    sim = camera(client=client, tmp_path=tmp_path)
+    for _ in range(len(RAW["scenario"]) * 2):
+        sim.send_next()
+    assert client.sent == [(CONTENT_TYPE, CLEAN_DATA), (CONTENT_TYPE, CORRODED_DATA)] * 2
+
+
+def test_a_refused_frame_is_logged_and_skipped(tmp_path: Any) -> None:
+    client = FakeClient(refuse=True)
+    sim = camera(client=client, tmp_path=tmp_path)
+    sim.send_next()
+    assert sim.sent == 0
+
+
+def test_twin_sets_the_rate(tmp_path: Any) -> None:
+    sim = camera(client=FakeClient(), tmp_path=tmp_path)
+    assert sim.interval_s() == 1 / DEFAULT_FPS
+    sim.apply({FPS_FIELD: MAX_FPS})
+    assert sim.interval_s() == 1 / MAX_FPS
+    sim.apply({FPS_FIELD: "fast"})
+    assert sim.interval_s() == 1 / DEFAULT_FPS
