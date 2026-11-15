@@ -29,13 +29,37 @@ packages = ["src/superset_module_sdk"]
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "examples/minimal/main.py", "samples/smoother"]
-mypy_path = "samples/smoother"
-exclude = ["tests/e2e/"]
+files = [
+  "src",
+  "tests",
+  "examples/minimal/main.py",
+  "samples/smoother",
+  "samples/camera-sim",
+  "samples/corrosion-classifier",
+  "samples/inspection-report",
+]
+mypy_path = "samples/smoother:samples/camera-sim:samples/corrosion-classifier:samples/inspection-report"
+# The classifier's model files need numpy, onnxruntime and PyTorch, which only its image has.
+exclude = ["tests/e2e/", "samples/corrosion-classifier/(onnx_model|export_model)\\.py$"]
+
+[[tool.mypy.overrides]]
+module = ["onnx_model", "export_model"]
+follow_imports = "skip"
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "samples/smoother/tests"]
-pythonpath = ["samples/smoother"]
+testpaths = [
+  "tests",
+  "samples/smoother/tests",
+  "samples/camera-sim/tests",
+  "samples/corrosion-classifier/tests",
+  "samples/inspection-report/tests",
+]
+pythonpath = [
+  "samples/smoother",
+  "samples/camera-sim",
+  "samples/corrosion-classifier",
+  "samples/inspection-report",
+]
 addopts = "--ignore=tests/e2e --cov=superset_module_sdk --cov-report=term-missing --cov-fail-under=90"
 
 [tool.ruff]
