@@ -215,3 +215,17 @@ def test_parse_frame_drops_a_missing_or_other_content_type(properties: Propertie
 def test_parse_frame_drops_retained_and_empty_frames() -> None:
     assert parse(retain=True) is None
     assert parse(payload=b"") is None
+
+
+def test_frame_variable_id_round_trips_and_validates() -> None:
+    props = frame_properties(
+        content_type=JPEG, data=DATA, timestamp=NOW, variable_id="var-cam-1"
+    )
+    parsed = parse_frame(payload=DATA, properties=props, retain=False, topic=FRAMES)
+    assert parsed is not None and parsed.variable_id == "var-cam-1"
+    with pytest.raises(FrameError):
+        frame_properties(content_type=JPEG, data=DATA, timestamp=NOW, variable_id=" ")
+    with pytest.raises(FrameError):
+        frame_properties(content_type=JPEG, data=DATA, timestamp=NOW, variable_id="bad\nid")
+    dup = [("variableId", "a"), ("variableId", "b")]
+    assert parse(properties=received(user_properties=dup)) is None

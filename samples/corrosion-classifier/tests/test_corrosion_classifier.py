@@ -87,3 +87,26 @@ def test_without_a_score_variable_frames_are_not_scored() -> None:
     module.on_frame(frame())
     module.score_next(NO_WAIT_S)
     assert scorer.scored == [] and client.sent == []
+
+
+def test_dual_streams_route_one_to_one_with_round_robin_fairness() -> None:
+    module, client, _ = classifier()
+    module.apply(
+        {
+            "variables": {
+                "var-score-1": {"name": "corrosion_score_1"},
+                "var-score-2": {"name": "corrosion_score_2"},
+            }
+        }
+    )
+    f1 = Frame(
+        content_type="image/jpeg", data=JPEG + b"1", timestamp=100, topic=TOPIC, variable_id="cam-1"
+    )
+    f2 = Frame(
+        content_type="image/jpeg", data=JPEG + b"2", timestamp=200, topic=TOPIC, variable_id="cam-2"
+    )
+    module.on_frame(f1)
+    module.on_frame(f2)
+    module.score_next(NO_WAIT_S)
+    module.score_next(NO_WAIT_S)
+    assert client.sent == [("var-score-1", SCORE, 100), ("var-score-2", SCORE, 200)]

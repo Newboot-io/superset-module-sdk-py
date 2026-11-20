@@ -36,11 +36,20 @@ class FakeClient:
     def __init__(self, *, refuse: bool = False) -> None:
         self.refuse = refuse
         self.sent: list[tuple[str, bytes]] = []
+        self.sent_streams: list[tuple[str | None, bytes]] = []
 
-    def send_frame(self, *, content_type: str, data: bytes, timestamp: Any = None) -> bool:
+    def send_frame(
+        self,
+        *,
+        content_type: str,
+        data: bytes,
+        timestamp: Any = None,
+        variable_id: str | None = None,
+    ) -> bool:
         if self.refuse:
             raise FrameError("frame data is not valid")
         self.sent.append((content_type, data))
+        self.sent_streams.append((variable_id, data))
         return True
 
 
@@ -99,3 +108,20 @@ def test_twin_sets_the_rate(tmp_path: Any) -> None:
     assert sim.interval_s() == 1 / MAX_FPS
     sim.apply({FPS_FIELD: "fast"})
     assert sim.interval_s() == 1 / DEFAULT_FPS
+
+
+def test_dual_camera_variables_emit_staggered_tagged_streams(tmp_path: Any) -> None:
+    client = FakeClient()
+    sim = camera(client=client, tmp_path=tmp_path)
+    sim.apply(
+        {
+            FPS_FIELD: DEFAULT_FPS,
+            "variables": {
+                "var-cam-1": {"modelId": "dtmi:com:newboot:var_image_frame;1", "name": "camera_1"},
+                "var-cam-2": {"modelId": "dtmi:com:newboot:var_image_frame;1", "name": "camera_2"},
+            },
+        }
+    )
+    sim.send_next()
+    # 2-frame cycle: stream 1 starts at offset 0 (CLEAN), stream 2 at offset 1 (CORRODED).
+    assert client.sent_streams == [("var-cam-1", CLEAN_DATA), ("var-cam-2", CORRODED_DATA)]

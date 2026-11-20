@@ -22,6 +22,7 @@ from playlist import (
     LABELS,
     Manifest,
     Playlist,
+    camera_variables,
     frame_error,
     next_due,
     parse_manifest,
@@ -77,7 +78,7 @@ def load_frames(directory: str) -> tuple[Manifest, dict[str, bytes]]:
 
 
 class CameraSim:
-    """The module's state: the playlist and the frame rate."""
+    """The module's state: one staggered playlist per linked camera stream and the frame rate."""
 
     def __init__(
         self, *, client: ModuleClient, frames: Mapping[str, bytes], manifest: Manifest
@@ -86,7 +87,9 @@ class CameraSim:
         self.fps = read_settings({}).fps
         self.frames = frames
         self.lock = threading.Lock()
+        self.manifest = manifest
         self.playlist = Playlist(manifest)
+        self.streams: dict[str | None, Playlist] = {None: self.playlist}
         self.sent = 0
 
     def apply(self, twin: ModuleTwin) -> None:
@@ -94,26 +97,61 @@ class CameraSim:
         settings = read_settings(twin)
         for field in settings.defaulted:
             log.warning("twin: %s missing or invalid, using the default", field)
+        variables = camera_variables(twin)
         with self.lock:
             self.fps = settings.fps
-        log.info("twin: %d frames per second", settings.fps)
+            if not variables:
+                self.streams = {None: self.streams.get(None) or self.playlist}
+            else:
+                count = len(variables)
+                rebuilt: dict[str | None, Playlist] = {}
+                for index, variable_id in enumerate(variables):
+                    existing = self.streams.get(variable_id)
+                    if existing is not None:
+                        rebuilt[variable_id] = existing
+                    else:
+                        offset = (index * self.manifest.cycle) // count
+                        rebuilt[variable_id] = Playlist(self.manifest, offset=offset)
+                self.streams = rebuilt
+        if variables:
+            log.info(
+                "twin: %d frames per second across %d camera streams (%s)",
+                settings.fps,
+                len(variables),
+                ", ".join(variables),
+            )
+        else:
+            log.info("twin: %d frames per second", settings.fps)
 
     def interval_s(self) -> float:
         with self.lock:
             return 1.0 / self.fps
 
     def send_next(self) -> None:
-        """Send the playlist's next frame, stamped now. Not connected, the frame is dropped
+        """Send each active stream's next frame, stamped now. Not connected, the frame is dropped
         (and counted as an enqueue error by the SDK): a camera does not wait."""
-        shot = self.playlist.next()
-        try:
-            self.client.send_frame(content_type=CONTENT_TYPE, data=self.frames[shot.file.sha256])
-        except FrameError as error:  # names the field, never the frame
-            log.warning("frame not sent: %s", error)
-            return
-        self.sent += 1
-        if self.sent == 1 or self.sent % LOG_EVERY == 0:
-            log.info("sent %d frames (now in a %s stretch)", self.sent, shot.label)
+        with self.lock:
+            batch = [
+                (variable_id, playlist.next()) for variable_id, playlist in self.streams.items()
+            ]
+        for variable_id, shot in batch:
+            try:
+                self.client.send_frame(
+                    content_type=CONTENT_TYPE,
+                    data=self.frames[shot.file.sha256],
+                    variable_id=variable_id,
+                )
+            except FrameError as error:  # names the field, never the frame
+                log.warning("frame not sent: %s", error)
+                continue
+            self.sent += 1
+            if self.sent == 1 or self.sent % LOG_EVERY == 0:
+                log.info(
+                    "sent %d frames (stream %s in a %s stretch)",
+                    self.sent,
+                    variable_id or "default",
+                    shot.label,
+                )
 
 
 def main() -> None:

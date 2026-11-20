@@ -39,6 +39,7 @@ from reporting import (
     read_report_settings,
 )
 from window_rule import (
+    SCORE_PREFIX,
     Decision,
     Incident,
     Rules,
@@ -94,16 +95,59 @@ def now_ms() -> int:
     return int(time.time() * MS_PER_S)
 
 
+REPORT_PREFIX = f"{REPORT_NAME}_"
+
+
+class ReportRouter:
+    """Strict 1-to-1 mapping from score streams to `inspection_report` / `inspection_report_*`
+    output variables. Prefers matching name suffix (e.g. `corrosion_score_1` ->
+    `inspection_report_1`), otherwise binds deterministically to the first unbound report
+    variable."""
+
+    def __init__(self) -> None:
+        self._outputs: tuple[tuple[str, str], ...] = ()  # (variable_id, name)
+        self._bindings: dict[str, str] = {}
+
+    def update(self, outputs: tuple[tuple[str, str], ...]) -> None:
+        self._outputs = outputs
+        valid_ids = {variable_id for variable_id, _ in outputs}
+        self._bindings = {
+            stream: variable_id
+            for stream, variable_id in self._bindings.items()
+            if variable_id in valid_ids
+        }
+
+    def resolve(self, *, score_name: str | None, stream: str) -> str | None:
+        existing = self._bindings.get(stream)
+        if existing is not None:
+            return existing
+        taken = set(self._bindings.values())
+        if score_name is not None and score_name.startswith(SCORE_PREFIX):
+            expected = f"{REPORT_PREFIX}{score_name[len(SCORE_PREFIX) :]}"
+            for variable_id, name in self._outputs:
+                if name == expected and variable_id not in taken:
+                    self._bindings[stream] = variable_id
+                    return variable_id
+        for variable_id, _ in self._outputs:
+            if variable_id not in taken:
+                self._bindings[stream] = variable_id
+                return variable_id
+        return None
+
+
 class Inspector:
-    """The module's state: the rule's state per score stream, the twin settings, and the
-    incidents waiting for the model."""
+    """The module's state: the rule's state per score stream, the twin settings, 1-to-1 report
+    routing, and the incidents waiting for the model."""
 
     def __init__(self, *, client: ModuleClient, explainer: Explainer) -> None:
         self.client = client
         self.explainer = explainer
         self.ignored = 0
         self.lock = threading.Lock()
-        self.pending: queue.Queue[Incident] = queue.Queue(maxsize=MAX_PENDING_INCIDENTS)
+        self.pending: queue.Queue[tuple[Incident, str | None]] = queue.Queue(
+            maxsize=MAX_PENDING_INCIDENTS
+        )
+        self.report_router = ReportRouter()
         self.report_settings = read_report_settings({})
         self.report_variable: str | None = None
         self.rules = Rules()
@@ -115,10 +159,11 @@ class Inspector:
         report_settings = read_report_settings(twin)
         for field in (*settings.defaulted, *report_settings.defaulted):
             log.info("twin: %s missing or invalid, using the default", field)
-        variable = report_variable(twin)
+        variables = report_variables(twin)
         with self.lock:
             self.report_settings = report_settings
-            self.report_variable = variable
+            self.report_router.update(variables)
+            self.report_variable = variables[0][0] if variables else None
             self.rules = settings.rules
         rules = settings.rules
         log.info(
@@ -130,8 +175,13 @@ class Inspector:
             rules.cooldown_s,
             rules.gap_s,
         )
-        if variable is None:
+        if not variables:
             log.warning("twin: no inspection_report variable: incidents are logged, not reported")
+        else:
+            desc = ", ".join(f"{name}={vid}" for vid, name in variables)
+            log.info(
+                "twin: sending inspection reports to %d variable(s) (%s)", len(variables), desc
+            )
 
     def on_telemetry(self, telemetry: Telemetry) -> None:
         """MQTT thread: one score through the rule; a fired incident waits for the model."""
@@ -170,12 +220,16 @@ class Inspector:
                 incident.window_size,
             )
             try:
-                self.pending.put_nowait(incident)
+                self.pending.put_nowait((incident, telemetry.name))
             except queue.Full:
                 log.warning(
                     "incident %s: model busy, reported without explanation", incident.event_id
                 )
-                self.send(generation=busy_generation(), incident=incident)
+                self.send(
+                    generation=busy_generation(),
+                    incident=incident,
+                    score_name=telemetry.name,
+                )
 
     def _ignored(self, reason: str) -> None:
         self.ignored += 1
@@ -185,12 +239,12 @@ class Inspector:
     def report_next(self, timeout_s: float) -> None:
         """Report thread: explain the next incident, if any, and send the report."""
         try:
-            incident = self.pending.get(timeout=timeout_s)
+            incident, score_name = self.pending.get(timeout=timeout_s)
         except queue.Empty:
             return
         with self.lock:
             settings = self.report_settings
-            variable = self.report_variable
+            variable = self.report_router.resolve(score_name=score_name, stream=incident.stream)
         if variable is None:
             return  # logged when the twin was applied: no model call for a report not sent
         generation = self.explainer.complete(
@@ -204,12 +258,14 @@ class Inspector:
         )
         if generation.error is not None:
             log.warning("incident %s: model failed (%s)", incident.event_id, generation.error)
-        self.send(generation=generation, incident=incident)
+        self.send(generation=generation, incident=incident, score_name=score_name)
 
-    def send(self, *, generation: Generation, incident: Incident) -> None:
+    def send(
+        self, *, generation: Generation, incident: Incident, score_name: str | None = None
+    ) -> None:
         with self.lock:
             settings: ReportSettings = self.report_settings
-            variable = self.report_variable
+            variable = self.report_router.resolve(score_name=score_name, stream=incident.stream)
         if variable is None:
             return
         report = bounded_report(
@@ -225,11 +281,12 @@ class Inspector:
             log.error("incident %s: report refused: %s", incident.event_id, error)
             return
         log.info(
-            "incident %s: report of %d bytes %s in %.1f s",
+            "incident %s: report of %d bytes %s in %.1f s (to %s)",
             incident.event_id,
             len(report),
             "sent" if sent else "dropped (not connected)",
             generation.seconds,
+            variable,
         )
 
     def run(self) -> None:
@@ -237,15 +294,32 @@ class Inspector:
             self.report_next(WAIT_FOR_INCIDENT_S)
 
 
-def report_variable(twin: ModuleTwin) -> str | None:
-    """The id of the variable named `inspection_report`, or None; the smallest id wins."""
+def is_report_name(name: object) -> bool:
+    return isinstance(name, str) and (name == REPORT_NAME or name.startswith(REPORT_PREFIX))
+
+
+def report_variables(twin: ModuleTwin) -> tuple[tuple[str, str], ...]:
+    """All `inspection_report` / `inspection_report_*` variables in the twin, sorted by
+    (name, id) for deterministic 1-to-1 stream binding."""
     variables = twin.get(VARIABLES_KEY)
     if not isinstance(variables, dict):
-        return None
-    for variable_id, variable in sorted(variables.items()):
-        if isinstance(variable, dict) and variable.get(NAME_KEY) == REPORT_NAME:
-            return str(variable_id)
-    return None
+        return ()
+    found: list[tuple[str, str]] = []
+    for variable_id, variable in variables.items():
+        if not isinstance(variable, dict):
+            continue
+        name = variable.get(NAME_KEY)
+        if is_report_name(name):
+            assert isinstance(name, str)
+            found.append((str(variable_id), name))
+    found.sort(key=lambda item: (item[1], item[0]))
+    return tuple(found[:MAX_STREAMS])
+
+
+def report_variable(twin: ModuleTwin) -> str | None:
+    """The id of the first `inspection_report` variable in the twin, or None."""
+    variables = report_variables(twin)
+    return variables[0][0] if variables else None
 
 
 def busy_generation() -> Generation:

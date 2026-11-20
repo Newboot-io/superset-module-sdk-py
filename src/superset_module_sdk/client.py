@@ -194,15 +194,26 @@ class ModuleClient:
         return self._enqueue(payload=payload, properties=None, topic=self._telemetry_topic)
 
     def send_frame(
-        self, *, content_type: str, data: bytes, timestamp: int | float | None = None
+        self,
+        *,
+        content_type: str,
+        data: bytes,
+        timestamp: int | float | None = None,
+        variable_id: str | None = None,
     ) -> bool:
         """Publish one camera frame on this module's frames topic (QoS 0, not retained), with its
-        content type and capture time (epoch ms, now when not given) as MQTT 5 properties. The
-        broker accepts it only while a `frame` route leaves this module; frames never leave the
-        cluster. Returns False when the client is not connected (also before connect()) or the
-        MQTT client refuses the publish: the frame is dropped and counted as an enqueue error.
+        content type, capture time (epoch ms, now when not given), and optional source variableId
+        as MQTT 5 properties. The broker accepts it only while a `frame` route leaves this module;
+        frames never leave the cluster. Returns False when the client is not connected (also before
+        connect()) or the MQTT client refuses the publish: the frame is dropped and counted as an
+        enqueue error.
         Raises FrameError naming the invalid field."""
-        properties = frame_properties(content_type=content_type, data=data, timestamp=timestamp)
+        properties = frame_properties(
+            content_type=content_type,
+            data=data,
+            timestamp=timestamp,
+            variable_id=variable_id,
+        )
         return self._enqueue(payload=data, properties=properties, topic=self._frames_topic)
 
     def on_telemetry(self, handler: TelemetryHandler) -> None:

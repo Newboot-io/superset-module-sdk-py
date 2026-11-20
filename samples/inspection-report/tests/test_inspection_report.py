@@ -110,3 +110,39 @@ def test_a_full_queue_reports_without_waiting_for_the_model() -> None:
             module.on_telemetry(score(step=step, topic=topic))
     assert len(client.sent) == 1
     assert json.loads(client.sent[0][1])["generator"]["error"] == BUSY
+
+
+def test_dual_score_streams_route_one_to_one_to_paired_report_variables() -> None:
+    module, client, _ = inspector()
+    module.apply(
+        {
+            "variables": {
+                "var-rep-1": {"name": "inspection_report_1"},
+                "var-rep-2": {"name": "inspection_report_2"},
+            }
+        }
+    )
+    now_ms = int(time.time() * MS_PER_S) - DEFAULT_WINDOW * 1000
+    for step in range(DEFAULT_WINDOW):
+        module.on_telemetry(
+            Telemetry(
+                name="corrosion_score_2",
+                timestamp=now_ms + step * 500,
+                topic=INPUT,
+                value=0.95,
+                variable_id="var-score-2",
+            )
+        )
+        module.on_telemetry(
+            Telemetry(
+                name="corrosion_score_1",
+                timestamp=now_ms + step * 500,
+                topic=INPUT,
+                value=0.95,
+                variable_id="var-score-1",
+            )
+        )
+    module.report_next(NO_WAIT_S)
+    module.report_next(NO_WAIT_S)
+    sent_vars = [variable_id for variable_id, _ in client.sent]
+    assert sent_vars == ["var-rep-2", "var-rep-1"]

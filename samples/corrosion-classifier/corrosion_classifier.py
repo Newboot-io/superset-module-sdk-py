@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 
-from scoring import LatestSlot, score_variable
+from scoring import MultiStreamLatestSlot, StreamRouter, score_variables
 
 from superset_module_sdk import (
     METRICS_CONTENT_TYPE,
@@ -42,47 +42,62 @@ class Scorer(Protocol):
     def score(self, image_bytes: bytes) -> float: ...
 
 
+STREAM_SEPARATOR = "|"
+
+
+def frame_stream_key(frame: Frame) -> str:
+    """Stable identity of one camera stream: its topic plus optional variableId."""
+    if frame.variable_id:
+        return STREAM_SEPARATOR.join((frame.topic, frame.variable_id))
+    return frame.topic
+
+
 class Classifier:
-    """The module's state: the latest unscored frame and the id of the variable it sends."""
+    """The module's state: per-stream latest unscored frames and strict 1-to-1 stream-to-variable
+    routing."""
 
     def __init__(self, *, client: ModuleClient, scorer: Scorer) -> None:
         self.client = client
         self.dropped = 0
         self.failed = 0
         self.lock = threading.Lock()
+        self.router = StreamRouter()
         self.scored = 0
         self.scorer = scorer
-        self.slot: LatestSlot[Frame] = LatestSlot()
+        self.slot: MultiStreamLatestSlot[Frame] = MultiStreamLatestSlot()
         self.variable: str | None = None
 
     def apply(self, twin: ModuleTwin) -> None:
         """Called with the twin at start and again on every reload."""
-        variable = score_variable(twin)
+        variables = score_variables(twin)
         with self.lock:
-            self.variable = variable
-        if variable is None:
+            self.router.update(variables)
+            self.variable = variables[0].id if variables else None
+        if not variables:
             log.warning("twin: no corrosion_score variable: frames are not scored")
         else:
-            log.info("twin: sending corrosion_score to %s", variable)
+            desc = ", ".join(f"{item.name}={item.id}" for item in variables)
+            log.info("twin: sending corrosion scores to %d variable(s) (%s)", len(variables), desc)
 
     def on_frame(self, frame: Frame) -> None:
-        """MQTT thread: keep the latest frame only; the inference thread scores it."""
-        self.slot.put(frame)
+        """MQTT thread: keep the latest frame per stream; the inference thread scores fairly."""
+        self.slot.put(frame_stream_key(frame), frame)
 
     def score_next(self, timeout_s: float) -> None:
-        """Inference thread: score the latest frame, if one arrived, and send its score."""
+        """Inference thread: score the next stream's latest frame and send its score."""
         taken = self.slot.take(timeout_s)
         if taken is None:
             return
-        with self.lock:
-            variable = self.variable
-        self.dropped += taken.dropped
-        if variable is None:
-            return
         frame = taken.item
+        stream = frame_stream_key(frame)
+        with self.lock:
+            target = self.router.resolve(stream)
+        self.dropped += taken.dropped
+        if target is None:
+            return
         try:
             score = self.scorer.score(frame.data)
-            self.client.send_telemetry(variable, score, timestamp=frame.timestamp)
+            self.client.send_telemetry(target.id, score, timestamp=frame.timestamp)
         # A bad image (Pillow's errors, a decompression bomb), an inference error or a refused
         # value: one frame is lost, the thread goes on. The type is logged, never the frame.
         except Exception as error:
@@ -92,9 +107,10 @@ class Classifier:
         self.scored += 1
         if self.scored == 1 or self.scored % LOG_EVERY == 0:
             log.info(
-                "scored %d frames from %s (%d replaced while busy, %d failed)",
+                "scored %d frames (latest %s -> %s; %d replaced while busy, %d failed)",
                 self.scored,
-                frame.topic,
+                stream,
+                target.name,
                 self.dropped,
                 self.failed,
             )

@@ -22,6 +22,11 @@ MIN_FPS = 1
 MAX_FPS = 5
 DEFAULT_FPS = 2
 FPS_FIELD = "fps"
+VARIABLES_KEY = "variables"
+NAME_KEY = "name"
+MODEL_ID_KEY = "modelId"
+IMAGE_FRAME_MODEL = "dtmi:com:newboot:var_image_frame;1"
+MAX_CAMERA_STREAMS = 32
 
 CLEAN = "clean"
 CORRODED = "corroded"
@@ -189,14 +194,34 @@ class Shot:
     label: str
 
 
+def camera_variables(twin: Mapping[str, Any]) -> tuple[str, ...]:
+    """Linked image-frame variable ids from the module twin, sorted by (name, id).
+    When `modelId` is present on a variable, only `dtmi:com:newboot:var_image_frame;1` is kept.
+    Capped at MAX_CAMERA_STREAMS."""
+    variables = twin.get(VARIABLES_KEY)
+    if not isinstance(variables, dict):
+        return ()
+    entries: list[tuple[str, str]] = []
+    for variable_id, variable in variables.items():
+        if not isinstance(variable_id, str) or not variable_id or not isinstance(variable, dict):
+            continue
+        model_id = variable.get(MODEL_ID_KEY)
+        if model_id is not None and model_id != IMAGE_FRAME_MODEL:
+            continue
+        name = variable.get(NAME_KEY)
+        entries.append((name if isinstance(name, str) else "", variable_id))
+    entries.sort()
+    return tuple(variable_id for _, variable_id in entries[:MAX_CAMERA_STREAMS])
+
+
 class Playlist:
     """Walks the scenario forever; each label's pool is used round-robin, so consecutive frames
     of one stretch differ."""
 
-    def __init__(self, manifest: Manifest) -> None:
+    def __init__(self, manifest: Manifest, *, offset: int = 0) -> None:
         self._manifest = manifest
         self._next_in_pool = dict.fromkeys(LABELS, 0)
-        self._position = 0  # frames into the current pass of the scenario
+        self._position = offset % manifest.cycle  # frames into the current pass of the scenario
 
     def next(self) -> Shot:
         offset = self._position

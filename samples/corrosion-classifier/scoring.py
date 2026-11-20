@@ -27,12 +27,14 @@ PROMPTS: dict[str, tuple[str, ...]] = {
 
 # What the module sends: one score per frame, a double from 0 to 1.
 SCORE_NAME = "corrosion_score"
+SCORE_PREFIX = f"{SCORE_NAME}_"
 # The twin's variables: an object of variable id to variable, each with its `name`.
 VARIABLES_KEY = "variables"
 NAME_KEY = "name"
 SCORE_DECIMALS = 4
 MIN_SCORE = 0.0
 MAX_SCORE = 1.0
+MAX_STREAMS = 32
 
 # The model's input: a square RGB image, scaled to [-1, 1] (SigLIP's preprocessor: rescale by
 # 1/255, then mean 0.5 and std 0.5 per channel, after a bicubic resize).
@@ -62,16 +64,66 @@ def corrosion_score(*, clean_similarity: float, corroded_similarity: float, scal
     return round(min(MAX_SCORE, max(MIN_SCORE, score)), SCORE_DECIMALS)
 
 
-def score_variable(twin: Mapping[str, Any]) -> str | None:
-    """The id of the variable named `corrosion_score` in the twin, or None. The superset assigns
-    the ids; the name identifies it. With a repeated name, the smallest id wins."""
+@dataclass(frozen=True)
+class ScoreVariable:
+    """One corrosion score output variable declared on the module twin."""
+
+    id: str
+    name: str
+
+
+def is_score_name(name: object) -> bool:
+    return isinstance(name, str) and (name == SCORE_NAME or name.startswith(SCORE_PREFIX))
+
+
+def score_variables(twin: Mapping[str, Any]) -> tuple[ScoreVariable, ...]:
+    """All linked `corrosion_score` / `corrosion_score_*` variables in the twin, sorted by
+    (name, id) for deterministic 1-to-1 stream binding."""
     variables = twin.get(VARIABLES_KEY)
     if not isinstance(variables, dict):
+        return ()
+    found: list[ScoreVariable] = []
+    for variable_id, variable in variables.items():
+        if not isinstance(variable, dict):
+            continue
+        name = variable.get(NAME_KEY)
+        if is_score_name(name):
+            assert isinstance(name, str)
+            found.append(ScoreVariable(id=str(variable_id), name=name))
+    found.sort(key=lambda item: (item.name, item.id))
+    return tuple(found[:MAX_STREAMS])
+
+
+def score_variable(twin: Mapping[str, Any]) -> str | None:
+    """The id of the first `corrosion_score` variable in the twin, or None."""
+    variables = score_variables(twin)
+    return variables[0].id if variables else None
+
+
+class StreamRouter:
+    """Strict 1-to-1 mapping from incoming camera streams to configured output variables."""
+
+    def __init__(self) -> None:
+        self._outputs: tuple[ScoreVariable, ...] = ()
+        self._bindings: dict[str, ScoreVariable] = {}
+
+    def update(self, outputs: tuple[ScoreVariable, ...]) -> None:
+        self._outputs = outputs
+        valid_ids = {item.id for item in outputs}
+        self._bindings = {
+            stream: target for stream, target in self._bindings.items() if target.id in valid_ids
+        }
+
+    def resolve(self, stream: str) -> ScoreVariable | None:
+        existing = self._bindings.get(stream)
+        if existing is not None:
+            return existing
+        taken = {target.id for target in self._bindings.values()}
+        for candidate in self._outputs:
+            if candidate.id not in taken:
+                self._bindings[stream] = candidate
+                return candidate
         return None
-    for variable_id, variable in sorted(variables.items()):
-        if isinstance(variable, dict) and variable.get(NAME_KEY) == SCORE_NAME:
-            return str(variable_id)
-    return None
 
 
 @dataclass(frozen=True)
@@ -109,3 +161,38 @@ class LatestSlot(Generic[T]):
             self._dropped = 0
             self._item = None
             return taken
+
+
+class MultiStreamLatestSlot(Generic[T]):
+    """Per-stream latest-only slots with round-robin fairness so one busy stream never starves
+    another. Bounded to MAX_STREAMS distinct streams. Thread-safe."""
+
+    def __init__(self, *, max_streams: int = MAX_STREAMS) -> None:
+        self._condition = threading.Condition()
+        self._max_streams = max_streams
+        self._items: dict[str, T] = {}
+        self._dropped: dict[str, int] = {}
+        self._order: list[str] = []
+
+    def put(self, stream: str, item: T) -> bool:
+        with self._condition:
+            if stream not in self._items:
+                if len(self._items) >= self._max_streams:
+                    return False
+                self._order.append(stream)
+            else:
+                self._dropped[stream] = self._dropped.get(stream, 0) + 1
+            self._items[stream] = item
+            self._condition.notify()
+            return True
+
+    def take(self, timeout_s: float) -> Taken[T] | None:
+        with self._condition:
+            if not self._order:
+                self._condition.wait(timeout_s)
+            if not self._order:
+                return None
+            stream = self._order.pop(0)
+            item = self._items.pop(stream)
+            dropped = self._dropped.pop(stream, 0)
+            return Taken(dropped=dropped, item=item)

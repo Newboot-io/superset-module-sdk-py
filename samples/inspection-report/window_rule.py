@@ -29,6 +29,7 @@ EVENT_ID_SEPARATOR = "|"
 MS_PER_S = 1000
 
 SCORE_NAME = "corrosion_score"
+SCORE_PREFIX = f"{SCORE_NAME}_"
 MIN_SCORE = 0.0
 MAX_SCORE = 1.0
 
@@ -212,10 +213,15 @@ def read_settings(twin: Mapping[str, Any]) -> Settings:
     return Settings(defaulted=tuple(sorted(defaulted)), rules=rules)
 
 
+def is_score_name(name: str | None) -> bool:
+    return name is not None and (name == SCORE_NAME or name.startswith(SCORE_PREFIX))
+
+
 def score_sample(*, name: str | None, timestamp_ms: int, value: object) -> Sample | None:
-    """A received value the rule uses: a number from 0 to 1 sent as `corrosion_score`."""
+    """A received value the rule uses: a number from 0 to 1 sent as `corrosion_score` or
+    `corrosion_score_<suffix>`."""
     score = _number(value)
-    if name != SCORE_NAME or score is None or not MIN_SCORE <= score <= MAX_SCORE:
+    if not is_score_name(name) or score is None or not MIN_SCORE <= score <= MAX_SCORE:
         return None
     return Sample(score=score, timestamp_ms=timestamp_ms)
 
