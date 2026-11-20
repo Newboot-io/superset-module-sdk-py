@@ -22,6 +22,7 @@ from playlist import (
     LABELS,
     Manifest,
     Playlist,
+    camera_variable_names,
     camera_variables,
     frame_error,
     next_due,
@@ -49,6 +50,9 @@ METRICS = "/metrics"
 READYZ = "/readyz"
 LOG_EVERY = 500
 RETRY_TWIN_AFTER_S = 3
+SET_STREAM_COMMAND = "setStream"
+ALL_STREAMS = "*"
+DEFAULT_STREAM_LABEL = "default"
 
 logging.basicConfig(format="%(message)s", level=logging.INFO, stream=sys.stderr)
 log = logging.getLogger("camera-sim")
@@ -90,6 +94,8 @@ class CameraSim:
         self.manifest = manifest
         self.playlist = Playlist(manifest)
         self.streams: dict[str | None, Playlist] = {None: self.playlist}
+        self.stream_names: dict[str | None, str] = {None: DEFAULT_STREAM_LABEL}
+        self.disabled: set[str | None] = set()
         self.sent = 0
 
     def apply(self, twin: ModuleTwin) -> None:
@@ -98,10 +104,12 @@ class CameraSim:
         for field in settings.defaulted:
             log.warning("twin: %s missing or invalid, using the default", field)
         variables = camera_variables(twin)
+        names = camera_variable_names(twin)
         with self.lock:
             self.fps = settings.fps
             if not variables:
                 self.streams = {None: self.streams.get(None) or self.playlist}
+                self.stream_names = {None: DEFAULT_STREAM_LABEL}
             else:
                 count = len(variables)
                 rebuilt: dict[str | None, Playlist] = {}
@@ -113,6 +121,8 @@ class CameraSim:
                         offset = (index * self.manifest.cycle) // count
                         rebuilt[variable_id] = Playlist(self.manifest, offset=offset)
                 self.streams = rebuilt
+                self.stream_names = {vid: names.get(vid, vid) for vid in variables}
+            self.disabled &= set(self.streams)
         if variables:
             log.info(
                 "twin: %d frames per second across %d camera streams (%s)",
@@ -123,16 +133,57 @@ class CameraSim:
         else:
             log.info("twin: %d frames per second", settings.fps)
 
+    def set_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Command `setStream`: enable or disable one stream (by variableId or name) or all."""
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        target = payload.get("stream")
+        if target is not None and not isinstance(target, str):
+            raise ValueError("stream must be a string")
+        with self.lock:
+            if target is None or target == "" or target == ALL_STREAMS:
+                matched = list(self.streams)
+            else:
+                matched = [
+                    vid
+                    for vid in self.streams
+                    if vid == target
+                    or self.stream_names.get(vid) == target
+                    or (vid is None and target == DEFAULT_STREAM_LABEL)
+                ]
+            if not matched:
+                raise ValueError("unknown stream")
+            for vid in matched:
+                if enabled:
+                    self.disabled.discard(vid)
+                else:
+                    self.disabled.add(vid)
+            status = [
+                {
+                    "variableId": vid or DEFAULT_STREAM_LABEL,
+                    "name": self.stream_names.get(vid, vid or DEFAULT_STREAM_LABEL),
+                    "enabled": vid not in self.disabled,
+                }
+                for vid in self.streams
+            ]
+        state = "enabled" if enabled else "disabled"
+        names_log = ", ".join(m or DEFAULT_STREAM_LABEL for m in matched)
+        log.info("command setStream: %s (%s)", names_log, state)
+        return {"streams": status}
+
     def interval_s(self) -> float:
         with self.lock:
             return 1.0 / self.fps
 
     def send_next(self) -> None:
-        """Send each active stream's next frame, stamped now. Not connected, the frame is dropped
+        """Send each enabled stream's next frame, stamped now. Not connected, the frame is dropped
         (and counted as an enqueue error by the SDK): a camera does not wait."""
         with self.lock:
             batch = [
-                (variable_id, playlist.next()) for variable_id, playlist in self.streams.items()
+                (variable_id, playlist.next())
+                for variable_id, playlist in self.streams.items()
+                if variable_id not in self.disabled
             ]
         for variable_id, shot in batch:
             try:
@@ -204,6 +255,7 @@ def main() -> None:
     server = ThreadingHTTPServer(("", HEALTH_PORT), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     client.on_twin_change(camera.apply)
+    client.on_command(SET_STREAM_COMMAND, camera.set_stream)
     if client.config.twin is not None:
         threading.Thread(target=load_twin, daemon=True).start()
     else:

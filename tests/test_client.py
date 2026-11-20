@@ -864,3 +864,59 @@ def test_a_failing_frame_is_logged_and_never_stops_the_loop(
     message.payload = cast(bytes, None)  # nothing paho would ever hand over
     deliver(frame_sdk, message)
     assert caplog.messages == ["message ignored: TypeError"]
+
+
+def test_custom_command_handler_replies_with_result_or_error(
+    sdk: ModuleClient, fake: FakeMqtt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdk._subscribed = True
+    monkeypatch.setattr("superset_module_sdk.client._start_thread", lambda fn: fn())
+
+    with pytest.raises(SdkError, match="command name"):
+        sdk.on_command("reload", lambda _p: {})
+    with pytest.raises(SdkError, match="command name"):
+        sdk.on_command("bad/name", lambda _p: {})
+
+    def handle_set_stream(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload.get("enabled"), bool):
+            raise ValueError("enabled must be a boolean")
+        return {"enabled": payload["enabled"]}
+
+    sdk.on_command("setStream", handle_set_stream)
+
+    topic = f"{COMMANDS}/broadcast/setStream"
+    issued = now_ms()
+    reply1 = f"{REPLIES}/corr-1"
+    envelope = json.dumps(
+        {
+            "command": "setStream",
+            "correlationId": "corr-1",
+            "delivery": "broadcast",
+            "expiresAtMs": issued + 5_000,
+            "expiresAtUnixMs": issued + 5_000,
+            "issuedAtUnixMs": issued,
+            "payload": {"enabled": False},
+            "replyTopic": reply1,
+            "target": SCOPE,
+        }
+    ).encode()
+    sdk._handle(topic, envelope, False)
+    assert fake.published[-1][0] == reply1
+    assert fake.published[-1][1]["result"] == {"enabled": False}
+
+    reply2 = f"{REPLIES}/corr-2"
+    bad = json.dumps(
+        {
+            "command": "setStream",
+            "correlationId": "corr-2",
+            "delivery": "broadcast",
+            "expiresAtUnixMs": issued + 5_000,
+            "issuedAtUnixMs": issued,
+            "payload": {"enabled": "nope"},
+            "replyTopic": reply2,
+            "target": SCOPE,
+        }
+    ).encode()
+    sdk._handle(topic, bad, False)
+    assert fake.published[-1][0] == reply2
+    assert fake.published[-1][1]["error"] == "enabled must be a boolean"

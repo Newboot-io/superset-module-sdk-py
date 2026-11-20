@@ -52,9 +52,11 @@ RECONNECT_AFTER_S = 5
 COMMAND_AND_INPUT_QOS = 1
 FRAME_QOS = 0
 
+CommandHandler = Callable[[dict[str, Any]], dict[str, Any]]
 FrameHandler = Callable[[Frame], None]
 TelemetryHandler = Callable[[Telemetry], None]
 TwinHandler = Callable[[ModuleTwin], None]
+COMMAND_FAILED = "command failed"
 _Message = TypeVar("_Message")
 
 
@@ -69,6 +71,7 @@ class ModuleClient:
 
     def __init__(self, config: ModuleConfig, mqtt_client: mqtt.Client | None = None) -> None:
         self.config = config
+        self._command_handlers: dict[str, CommandHandler] = {}
         self._frame_handlers: list[FrameHandler] = []
         self._telemetry_handlers: list[TelemetryHandler] = []
         self._twin_handlers: list[TwinHandler] = []
@@ -229,6 +232,14 @@ class ModuleClient:
         """Call `handler` with the twin fetched again when the superset sends `reload`."""
         self._twin_handlers.append(handler)
 
+    def on_command(self, name: str, handler: CommandHandler) -> None:
+        """Handle a model-declared command `name` (other than `reload`). `handler` receives the
+        command payload dict and returns a JSON-serializable result dict; raising `ValueError`
+        replies with an error message."""
+        if not valid_segment(name) or name == RELOAD:
+            raise SdkError("command name is not valid")
+        self._command_handlers[name] = handler
+
     def close(self) -> None:
         """Disconnect and stop the background loop. The client cannot connect again."""
         self._closing = True
@@ -354,13 +365,38 @@ class ModuleClient:
         if not topic.startswith(self._command_prefix):
             return
         command = parse_command(topic, payload, retain, self.config.target)
-        # Only reload is handled in this version: other commands get no answer.
-        if command is None or command.name != RELOAD:
+        if command is None:
+            return
+        if command.name == RELOAD:
+            if not isinstance(command.payload, dict):
+                self._reply(command, {"error": INVALID_PAYLOAD})
+                return
+            _start_thread(lambda: self._reload(command))
+            return
+        handler = self._command_handlers.get(command.name)
+        if handler is None:
             return
         if not isinstance(command.payload, dict):
             self._reply(command, {"error": INVALID_PAYLOAD})
             return
-        _start_thread(lambda: self._reload(command))
+        _start_thread(lambda: self._invoke_command(command, handler))
+
+    def _invoke_command(self, command: Command, handler: CommandHandler) -> None:
+        assert isinstance(command.payload, dict)
+        try:
+            result = handler(command.payload)
+        except ValueError as error:
+            self._reply(command, {"error": str(error) or INVALID_PAYLOAD})
+            return
+        except Exception as error:  # its message may hold values: type only
+            log.error("command %s handler failed: %s", command.name, type(error).__name__)
+            self._reply(command, {"error": COMMAND_FAILED})
+            return
+        if not isinstance(result, dict):
+            log.error("command %s handler returned non-dict", command.name)
+            self._reply(command, {"error": COMMAND_FAILED})
+            return
+        self._reply(command, {"result": result})
 
     def _reload(self, command: Command) -> None:
         # One reload at a time.

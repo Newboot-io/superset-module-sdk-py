@@ -125,3 +125,50 @@ def test_dual_camera_variables_emit_staggered_tagged_streams(tmp_path: Any) -> N
     sim.send_next()
     # 2-frame cycle: stream 1 starts at offset 0 (CLEAN), stream 2 at offset 1 (CORRODED).
     assert client.sent_streams == [("var-cam-1", CLEAN_DATA), ("var-cam-2", CORRODED_DATA)]
+
+
+def test_set_stream_enables_and_disables_by_name_id_or_all(tmp_path: Any) -> None:
+    client = FakeClient()
+    sim = camera(client=client, tmp_path=tmp_path)
+    twin = {
+        FPS_FIELD: DEFAULT_FPS,
+        "variables": {
+            "var-cam-1": {"modelId": "dtmi:com:newboot:var_image_frame;1", "name": "camera_1"},
+            "var-cam-2": {"modelId": "dtmi:com:newboot:var_image_frame;1", "name": "camera_2"},
+        },
+    }
+    sim.apply(twin)
+
+    result = sim.set_stream({"stream": "camera_2", "enabled": False})
+    assert result == {
+        "streams": [
+            {"variableId": "var-cam-1", "name": "camera_1", "enabled": True},
+            {"variableId": "var-cam-2", "name": "camera_2", "enabled": False},
+        ]
+    }
+    sim.send_next()
+    assert client.sent_streams == [("var-cam-1", CLEAN_DATA)]
+
+    # Reload preserves disabled state on existing streams.
+    sim.apply(twin)
+    client.sent_streams.clear()
+    sim.send_next()
+    assert client.sent_streams == [("var-cam-1", CORRODED_DATA)]
+
+    # Disable all streams when stream is omitted.
+    sim.set_stream({"enabled": False})
+    client.sent_streams.clear()
+    sim.send_next()
+    assert client.sent_streams == []
+
+    # Re-enable by variableId.
+    result = sim.set_stream({"stream": "var-cam-2", "enabled": True})
+    assert result["streams"][1]["enabled"] is True
+    sim.send_next()
+    assert client.sent_streams == [("var-cam-2", CORRODED_DATA)]
+
+    # Invalid inputs raise ValueError.
+    with pytest.raises(ValueError, match="boolean"):
+        sim.set_stream({"stream": "camera_1", "enabled": "yes"})
+    with pytest.raises(ValueError, match="unknown stream"):
+        sim.set_stream({"stream": "camera_99", "enabled": False})

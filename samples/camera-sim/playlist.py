@@ -194,6 +194,19 @@ class Shot:
     label: str
 
 
+def camera_variable_names(twin: Mapping[str, Any]) -> dict[str, str]:
+    """Map linked image-frame variable ids to their display names (or id if unnamed)."""
+    variables = twin.get(VARIABLES_KEY)
+    if not isinstance(variables, dict):
+        return {}
+    names: dict[str, str] = {}
+    for variable_id in camera_variables(twin):
+        variable = variables.get(variable_id)
+        name = variable.get(NAME_KEY) if isinstance(variable, dict) else None
+        names[variable_id] = name if isinstance(name, str) and name else variable_id
+    return names
+
+
 def camera_variables(twin: Mapping[str, Any]) -> tuple[str, ...]:
     """Linked image-frame variable ids from the module twin, sorted by (name, id).
     When `modelId` is present on a variable, only `dtmi:com:newboot:var_image_frame;1` is kept.
