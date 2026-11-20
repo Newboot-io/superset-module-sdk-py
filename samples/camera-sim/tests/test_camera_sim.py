@@ -172,3 +172,27 @@ def test_set_stream_enables_and_disables_by_name_id_or_all(tmp_path: Any) -> Non
         sim.set_stream({"stream": "camera_1", "enabled": "yes"})
     with pytest.raises(ValueError, match="unknown stream"):
         sim.set_stream({"stream": "camera_99", "enabled": False})
+
+
+def test_twin_enabled_property_controls_streams(tmp_path: Any) -> None:
+    client = FakeClient()
+    sim = camera(client=client, tmp_path=tmp_path)
+    sim.apply(
+        {
+            FPS_FIELD: DEFAULT_FPS,
+            "variables": {
+                "var-cam-1": {
+                    "modelId": "dtmi:com:newboot:var_image_frame;1",
+                    "name": "camera_1",
+                    "enabled": True,
+                },
+                "var-cam-2": {
+                    "modelId": "dtmi:com:newboot:var_image_frame;1",
+                    "name": "camera_2",
+                    "enabled": False,
+                },
+            },
+        }
+    )
+    sim.send_next()
+    assert client.sent_streams == [("var-cam-1", CLEAN_DATA)]

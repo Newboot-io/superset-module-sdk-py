@@ -22,6 +22,7 @@ from playlist import (
     LABELS,
     Manifest,
     Playlist,
+    camera_variable_enabled,
     camera_variable_names,
     camera_variables,
     frame_error,
@@ -105,6 +106,7 @@ class CameraSim:
             log.warning("twin: %s missing or invalid, using the default", field)
         variables = camera_variables(twin)
         names = camera_variable_names(twin)
+        enabled_flags = camera_variable_enabled(twin)
         with self.lock:
             self.fps = settings.fps
             if not variables:
@@ -123,6 +125,11 @@ class CameraSim:
                 self.streams = rebuilt
                 self.stream_names = {vid: names.get(vid, vid) for vid in variables}
             self.disabled &= set(self.streams)
+            for vid, is_enabled in enabled_flags.items():
+                if is_enabled:
+                    self.disabled.discard(vid)
+                else:
+                    self.disabled.add(vid)
         if variables:
             log.info(
                 "twin: %d frames per second across %d camera streams (%s)",

@@ -194,6 +194,20 @@ class Shot:
     label: str
 
 
+def camera_variable_enabled(twin: Mapping[str, Any]) -> dict[str, bool]:
+    """Explicit `enabled` boolean flags declared on linked image-frame variables."""
+    variables = twin.get(VARIABLES_KEY)
+    if not isinstance(variables, dict):
+        return {}
+    flags: dict[str, bool] = {}
+    for variable_id in camera_variables(twin):
+        variable = variables.get(variable_id)
+        enabled = variable.get("enabled") if isinstance(variable, dict) else None
+        if isinstance(enabled, bool):
+            flags[variable_id] = enabled
+    return flags
+
+
 def camera_variable_names(twin: Mapping[str, Any]) -> dict[str, str]:
     """Map linked image-frame variable ids to their display names (or id if unnamed)."""
     variables = twin.get(VARIABLES_KEY)
