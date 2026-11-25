@@ -108,19 +108,14 @@ called.
 
 ## Model, runtime and licences
 
-- **Language model:** Gemma 3 4B instruction-tuned, `gemma-3-4b-it-Q4_K_M.gguf` from
-  [`ggml-org/gemma-3-4b-it-GGUF`](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF), revision
-  `d0976223747697cb51e056d85c532013931fe52e`, sha256
-  `882e8d2db44dc554fb0ea5077cb7e4bc49e7342a1f0da57901c0802ea21a0863`, checked at build time
+- **Language model:** Gemma 4 E4B instruction-tuned, `gemma-4-E4B-it-Q4_0.gguf` (~4.28 GiB) from
+  [`ggml-org/gemma-4-E4B-it-GGUF`](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF), revision
+  `8903cb408c7df39cde2ed15fac397e6d7be92951`, sha256
+  `a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2`, checked at build time
   (`ADD --checksum`).
-- **Gemma licence:** **Gemma is provided under and subject to the Gemma Terms of Use found at
-  [ai.google.dev/gemma/terms](https://ai.google.dev/gemma/terms).** Its use is also subject to the
-  [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy). This image
-  redistributes the model, unmodified, with that notice in `/models/NOTICE`
-  ([GEMMA_NOTICE.txt](GEMMA_NOTICE.txt)). Whoever redistributes the image must pass these terms
-  on.
-- **Runtime:** llama.cpp build b11681, the project's `server-cuda` image (CUDA 12.8, Ubuntu
-  24.04), pinned by digest `sha256:53bec65a6120e8ab8cb76af725c3b05a7f098b5308c96e5d9f8dad98f1f1f639`
+- **Licence:** **Apache 2.0** (see `/models/NOTICE`, [`GEMMA_NOTICE.txt`](GEMMA_NOTICE.txt)).
+- **Runtime:** llama.cpp build b12723, the project's `server-cuda` image (CUDA 12.8, Ubuntu
+  24.04), pinned by digest `sha256:76412d93bf5e929d6e8552039817b4216dff678c8451cbaebb2c22c80a4f0cfc`
   and used as the base image. llama.cpp is MIT-licensed; the CUDA libraries in the base image are
   under NVIDIA's CUDA licence.
 
@@ -130,11 +125,10 @@ and stops it on shutdown. llama.cpp offloads as many layers to the GPU as fit (i
 without a GPU it runs on the CPU. Reports are generated one at a time with temperature 0 and at
 most 400 tokens.
 
-**VRAM.** The context is fixed (4096 tokens, one slot) and all of Gemma's layers fit on an 8 GB
-GPU, so its VRAM is fixed when the model loads and does not grow with use: **about 2.9 GiB**
-(2949 MiB measured with this image's llama.cpp and model, all layers on the GPU). Time-slicing
-does not isolate VRAM between the modules sharing a GPU; with corrosion-classifier (capped at
-1 GiB, about 0.6 GiB used) both fit in the SE100's 8 GB RTX A1000.
+**VRAM.** The context is fixed (4096 tokens, one slot) and all of Gemma 4 E4B's layers fit on an
+8 GB GPU (~4.3 GiB weights + KV cache, ~4.8 GiB total). Time-slicing does not isolate VRAM between
+the modules sharing a GPU; with corrosion-classifier (capped at 1 GiB, about 0.6 GiB used) both fit
+comfortably in the SE100's 8 GB RTX A1000.
 
 ## Deployment
 

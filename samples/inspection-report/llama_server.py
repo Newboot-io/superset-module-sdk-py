@@ -21,13 +21,13 @@ from reporting import Generation
 
 # The baked model and runtime (Dockerfile): provenance carried in every report.
 LLAMA_SERVER_BINARY = "/app/llama-server"
-MODEL_PATH = "/models/gemma-3-4b-it-Q4_K_M.gguf"
+MODEL_PATH = "/models/gemma-4-E4B-it-Q4_0.gguf"
 LLM_MODEL = (
-    "gemma-3-4b-it Q4_K_M GGUF (ggml-org/gemma-3-4b-it-GGUF revision "
-    "d0976223747697cb51e056d85c532013931fe52e, sha256 "
-    "882e8d2db44dc554fb0ea5077cb7e4bc49e7342a1f0da57901c0802ea21a0863)"
+    "gemma-4-E4B-it Q4_0 GGUF (ggml-org/gemma-4-E4B-it-GGUF revision "
+    "8903cb408c7df39cde2ed15fac397e6d7be92951, sha256 "
+    "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2)"
 )
-LLM_RUNTIME = "llama.cpp b11681 server (server-cuda image)"
+LLM_RUNTIME = "llama.cpp b12723 server (server-cuda image)"
 
 LOOPBACK = "127.0.0.1"
 SERVER_PORT = 8081  # the module's own port, 8080, serves /healthz, /readyz and /metrics
@@ -85,6 +85,8 @@ def server_command(*, binary: str, model_path: str, port: int) -> list[str]:
         str(SLOTS),
         "--port",
         str(port),
+        "--reasoning",
+        "off",
     ]
 
 

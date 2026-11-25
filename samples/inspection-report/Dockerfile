@@ -16,13 +16,13 @@ COPY --from=wheel /wheels /wheels
 RUN pip install --no-cache-dir --require-hashes --target /opt/python -r /src/requirements.txt \
     && pip install --no-cache-dir --no-deps --target /opt/python /wheels/*.whl
 
-# llama.cpp b11681, server with CUDA 12.8, pinned by digest.
-FROM --platform=linux/amd64 ghcr.io/ggml-org/llama.cpp@sha256:53bec65a6120e8ab8cb76af725c3b05a7f098b5308c96e5d9f8dad98f1f1f639
-# Gemma 3 4B instruction-tuned, Q4_K_M, pinned by revision and checked by sha256 (Gemma Terms of
-# Use: GEMMA_NOTICE.txt).
+# llama.cpp b12723, server with CUDA 12.8 (Gemma 4 support), pinned by digest.
+FROM --platform=linux/amd64 ghcr.io/ggml-org/llama.cpp@sha256:76412d93bf5e929d6e8552039817b4216dff678c8451cbaebb2c22c80a4f0cfc
+# Gemma 4 E4B instruction-tuned, Q4_0 (~4.28 GiB), pinned by revision and checked by sha256
+# (Apache 2.0: GEMMA_NOTICE.txt).
 # The notice first: it creates /models as a readable folder (ADD --chmod would apply to it too).
 COPY samples/inspection-report/GEMMA_NOTICE.txt /models/NOTICE
-ADD --chmod=644 --checksum=sha256:882e8d2db44dc554fb0ea5077cb7e4bc49e7342a1f0da57901c0802ea21a0863 https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/d0976223747697cb51e056d85c532013931fe52e/gemma-3-4b-it-Q4_K_M.gguf /models/gemma-3-4b-it-Q4_K_M.gguf
+ADD --chmod=644 --checksum=sha256:a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2 https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/8903cb408c7df39cde2ed15fac397e6d7be92951/gemma-4-E4B-it-Q4_0.gguf /models/gemma-4-E4B-it-Q4_0.gguf
 COPY --from=python /opt/python /opt/python
 WORKDIR /module
 COPY samples/inspection-report/window_rule.py samples/inspection-report/reporting.py samples/inspection-report/llama_server.py samples/inspection-report/inspection_report.py ./
