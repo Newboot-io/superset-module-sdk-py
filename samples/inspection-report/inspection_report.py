@@ -280,13 +280,24 @@ class Inspector:
         except TelemetryError as error:  # names the field, never the value
             log.error("incident %s: report refused: %s", incident.event_id, error)
             return
+        file_sent = False
+        if sent and hasattr(self.client, "send_file"):
+            try:
+                file_sent = self.client.send_file(
+                    name=f"{incident.event_id}.json",
+                    data=report.encode("utf-8"),
+                    content_type="application/json",
+                )
+            except SdkError as error:
+                log.warning("incident %s: file publish refused: %s", incident.event_id, error)
         log.info(
-            "incident %s: report of %d bytes %s in %.1f s (to %s)",
+            "incident %s: report of %d bytes %s in %.1f s (to %s, file=%s)",
             incident.event_id,
             len(report),
             "sent" if sent else "dropped (not connected)",
             generation.seconds,
             variable,
+            "sent" if file_sent else "skipped",
         )
 
     def run(self) -> None:

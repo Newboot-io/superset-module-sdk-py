@@ -37,7 +37,7 @@ from .messages import (
     reply_payload,
     telemetry_payload,
 )
-from .topics import command_subscription, command_topic, frames_topic, telemetry_topic
+from .topics import command_subscription, command_topic, files_topic, frames_topic, telemetry_topic
 from .twin import ModuleTwin, fetch_twin
 
 log = logging.getLogger("superset_module_sdk")
@@ -218,6 +218,34 @@ class ModuleClient:
             variable_id=variable_id,
         )
         return self._enqueue(payload=data, properties=properties, topic=self._frames_topic)
+
+    def send_file(
+        self,
+        *,
+        name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        """Publish one file on this module's files topic (`output/files/.../{name}`, QoS 0, not
+        retained), with its MQTT 5 Content-Type property. The broker accepts it only while a
+        `files` route (e.g. Azure Blob Storage) leaves this module."""
+        if not valid_segment(name) or ".." in name:
+            raise SdkError("file name is not valid")
+        if not isinstance(data, bytes) or not 0 < len(data) <= MAX_PACKET_BYTES:
+            raise SdkError("file data is not valid")
+        if (
+            not isinstance(content_type, str)
+            or not content_type.strip()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in content_type)
+        ):
+            raise SdkError("file content type is not valid")
+        properties = Properties(PacketTypes.PUBLISH)  # type: ignore[no-untyped-call]
+        properties.ContentType = content_type
+        return self._enqueue(
+            payload=data,
+            properties=properties,
+            topic=files_topic(self.config.target, name),
+        )
 
     def on_telemetry(self, handler: TelemetryHandler) -> None:
         """Call `handler` for each message from a linked module (configuration.inputs)."""
