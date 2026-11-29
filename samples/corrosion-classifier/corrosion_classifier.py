@@ -12,7 +12,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 
-from scoring import MultiStreamLatestSlot, StreamRouter, score_variables
+from scoring import (
+    EvidenceGate,
+    MultiStreamLatestSlot,
+    StreamRouter,
+    evidence_config,
+    evidence_file_name,
+    score_variables,
+)
 
 from superset_module_sdk import (
     METRICS_CONTENT_TYPE,
@@ -59,6 +66,8 @@ class Classifier:
     def __init__(self, *, client: ModuleClient, scorer: Scorer) -> None:
         self.client = client
         self.dropped = 0
+        self.evidence = EvidenceGate()
+        self.evidence_sent = 0
         self.failed = 0
         self.lock = threading.Lock()
         self.router = StreamRouter()
@@ -70,14 +79,22 @@ class Classifier:
     def apply(self, twin: ModuleTwin) -> None:
         """Called with the twin at start and again on every reload."""
         variables = score_variables(twin)
+        ev_cfg = evidence_config(twin)
         with self.lock:
             self.router.update(variables)
             self.variable = variables[0].id if variables else None
+            self.evidence.configure(ev_cfg)
         if not variables:
             log.warning("twin: no corrosion_score variable: frames are not scored")
         else:
             desc = ", ".join(f"{item.name}={item.id}" for item in variables)
             log.info("twin: sending corrosion scores to %d variable(s) (%s)", len(variables), desc)
+        if ev_cfg.enabled:
+            log.info(
+                "twin: evidence frame export enabled (threshold=%.2f, rearm=%.2f)",
+                ev_cfg.threshold,
+                ev_cfg.rearm_threshold,
+            )
 
     def on_frame(self, frame: Frame) -> None:
         """MQTT thread: keep the latest frame per stream; the inference thread scores fairly."""
@@ -105,6 +122,25 @@ class Classifier:
             log.warning("frame not scored: %s", type(error).__name__)
             return
         self.scored += 1
+        with self.lock:
+            emit_evidence = self.evidence.should_emit(stream, score)
+        if emit_evidence:
+            name = evidence_file_name(target.name, frame.timestamp, frame.content_type)
+            try:
+                if self.client.send_file(
+                    name=name,
+                    data=frame.data,
+                    content_type=frame.content_type,
+                ):
+                    self.evidence_sent += 1
+                    log.info(
+                        "evidence frame sent: %s (score=%.4f, total=%d)",
+                        name,
+                        score,
+                        self.evidence_sent,
+                    )
+            except Exception as error:
+                log.warning("evidence frame not sent: %s", type(error).__name__)
         if self.scored == 1 or self.scored % LOG_EVERY == 0:
             log.info(
                 "scored %d frames (latest %s -> %s; %d replaced while busy, %d failed)",

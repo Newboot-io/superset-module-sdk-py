@@ -5,7 +5,15 @@ from __future__ import annotations
 from typing import Any, cast
 
 from corrosion_classifier import Classifier
-from scoring import SCORE_NAME
+from scoring import (
+    DEFAULT_EVIDENCE_REARM,
+    DEFAULT_EVIDENCE_THRESHOLD,
+    SCORE_NAME,
+    EvidenceConfig,
+    EvidenceGate,
+    evidence_config,
+    evidence_file_name,
+)
 
 from superset_module_sdk import Frame, ModuleClient
 
@@ -20,22 +28,39 @@ NO_WAIT_S = 0.0
 
 
 class FakeClient:
-    def __init__(self) -> None:
+    def __init__(self, *, fail_file: bool = False) -> None:
         self.sent: list[tuple[str, Any, Any]] = []
+        self.files: list[tuple[str, bytes, str]] = []
+        self.fail_file = fail_file
 
     def send_telemetry(self, variable_id: str, value: Any, timestamp: Any = None) -> bool:
         self.sent.append((variable_id, value, timestamp))
         return True
 
+    def send_file(
+        self,
+        *,
+        name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> bool:
+        if self.fail_file:
+            raise RuntimeError("broker rejected file")
+        self.files.append((name, data, content_type))
+        return True
+
 
 class FakeScorer:
-    def __init__(self) -> None:
+    def __init__(self, scores: list[float] | None = None) -> None:
         self.scored: list[bytes] = []
+        self._scores = list(scores) if scores is not None else []
 
     def score(self, image_bytes: bytes) -> float:
         if image_bytes == BAD:
             raise OSError("cannot identify image file")
         self.scored.append(image_bytes)
+        if self._scores:
+            return self._scores.pop(0)
         return SCORE
 
 
@@ -110,3 +135,75 @@ def test_dual_streams_route_one_to_one_with_round_robin_fairness() -> None:
     module.score_next(NO_WAIT_S)
     module.score_next(NO_WAIT_S)
     assert client.sent == [("var-score-1", SCORE, 100), ("var-score-2", SCORE, 200)]
+
+
+def test_evidence_disabled_by_default() -> None:
+    module, client, _ = classifier()
+    module.on_frame(frame())
+    module.score_next(NO_WAIT_S)
+    assert client.files == []
+    assert module.evidence_sent == 0
+
+
+def test_evidence_emits_once_per_incident_with_hysteresis() -> None:
+    client = FakeClient()
+    scorer = FakeScorer([0.92, 0.95, 0.50, 0.20, 0.88])
+    module = Classifier(client=cast(ModuleClient, client), scorer=scorer)
+    module.apply(
+        {
+            "variables": {VARIABLE: {"name": SCORE_NAME}},
+            "evidenceEnabled": True,
+            "evidenceThreshold": 0.85,
+            "evidenceRearmThreshold": 0.30,
+        }
+    )
+    for idx in range(5):
+        module.on_frame(frame(data=JPEG + bytes([idx]), timestamp=CAPTURED_MS + idx))
+        module.score_next(NO_WAIT_S)
+
+    assert len(client.sent) == 5
+    # Emits on frame 0 (0.92 >= 0.85), suppresses 1 (0.95) & 2 (0.50), rearms on 3 (0.20 < 0.30),
+    # then emits again on frame 4 (0.88 >= 0.85).
+    assert [name for name, _, _ in client.files] == [
+        f"evidence-{SCORE_NAME}-{CAPTURED_MS}.jpg",
+        f"evidence-{SCORE_NAME}-{CAPTURED_MS + 4}.jpg",
+    ]
+    assert [data for _, data, _ in client.files] == [JPEG + b"\x00", JPEG + b"\x04"]
+    assert module.evidence_sent == 2
+
+
+def test_evidence_error_does_not_break_telemetry() -> None:
+    client = FakeClient(fail_file=True)
+    scorer = FakeScorer([0.95])
+    module = Classifier(client=cast(ModuleClient, client), scorer=scorer)
+    module.apply({"variables": {VARIABLE: {"name": SCORE_NAME}}, "evidenceEnabled": True})
+    module.on_frame(frame())
+    module.score_next(NO_WAIT_S)
+    assert client.sent == [(VARIABLE, 0.95, CAPTURED_MS)]
+    assert module.scored == 1
+    assert module.evidence_sent == 0
+
+
+def test_evidence_config_and_file_name_sanitization() -> None:
+    assert evidence_config({}) == EvidenceConfig(
+        enabled=False,
+        threshold=DEFAULT_EVIDENCE_THRESHOLD,
+        rearm_threshold=DEFAULT_EVIDENCE_REARM,
+    )
+    cfg = evidence_config(
+        {"evidenceEnabled": True, "evidenceThreshold": 0.40, "evidenceRearmThreshold": 0.90}
+    )
+    assert cfg == EvidenceConfig(enabled=True, threshold=0.40, rearm_threshold=0.40)
+    bad = evidence_config(
+        {"evidenceEnabled": "yes", "evidenceThreshold": 2.5, "evidenceRearmThreshold": -1}
+    )
+    assert bad == EvidenceConfig(
+        enabled=False,
+        threshold=DEFAULT_EVIDENCE_THRESHOLD,
+        rearm_threshold=DEFAULT_EVIDENCE_REARM,
+    )
+    assert evidence_file_name("../bad/name", 12345, "image/png") == "evidence-bad-name-12345.png"
+    gate = EvidenceGate(EvidenceConfig(enabled=True, threshold=0.8, rearm_threshold=0.3))
+    assert gate.should_emit("stream-a", 0.9) is True
+    assert gate.should_emit("stream-a", 0.9) is False
+    assert gate.should_emit("stream-b", 0.9) is True

@@ -4,7 +4,9 @@ it sends and the latest-frame slot between the MQTT thread and the inference thr
 from __future__ import annotations
 
 import math
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
@@ -35,6 +37,15 @@ SCORE_DECIMALS = 4
 MIN_SCORE = 0.0
 MAX_SCORE = 1.0
 MAX_STREAMS = 32
+
+# Triggered evidence frame export (opt-in via module twin): emit one frame per incident with
+# per-stream hysteresis so Blob storage only receives failing frames, never the full camera stream.
+EVIDENCE_ENABLED_KEY = "evidenceEnabled"
+EVIDENCE_THRESHOLD_KEY = "evidenceThreshold"
+EVIDENCE_REARM_KEY = "evidenceRearmThreshold"
+DEFAULT_EVIDENCE_THRESHOLD = 0.85
+DEFAULT_EVIDENCE_REARM = 0.30
+_UNSAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
 # The model's input: a square RGB image, scaled to [-1, 1] (SigLIP's preprocessor: rescale by
 # 1/255, then mean 0.5 and std 0.5 per channel, after a bicubic resize).
@@ -196,3 +207,73 @@ class MultiStreamLatestSlot(Generic[T]):
             item = self._items.pop(stream)
             dropped = self._dropped.pop(stream, 0)
             return Taken(dropped=dropped, item=item)
+
+
+@dataclass(frozen=True)
+class EvidenceConfig:
+    """Twin configuration for triggered evidence frame export."""
+
+    enabled: bool = False
+    threshold: float = DEFAULT_EVIDENCE_THRESHOLD
+    rearm_threshold: float = DEFAULT_EVIDENCE_REARM
+
+
+def _unit_float(value: object, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    parsed = float(value)
+    if not math.isfinite(parsed) or not MIN_SCORE <= parsed <= MAX_SCORE:
+        return default
+    return parsed
+
+
+def evidence_config(twin: Mapping[str, Any]) -> EvidenceConfig:
+    """Read triggered evidence frame settings from the module twin. Invalid values fall back to
+    safe defaults; `rearm_threshold` is clamped to `<= threshold`."""
+    raw_enabled = twin.get(EVIDENCE_ENABLED_KEY)
+    enabled = raw_enabled is True
+    threshold = _unit_float(twin.get(EVIDENCE_THRESHOLD_KEY), DEFAULT_EVIDENCE_THRESHOLD)
+    rearm = min(threshold, _unit_float(twin.get(EVIDENCE_REARM_KEY), DEFAULT_EVIDENCE_REARM))
+    return EvidenceConfig(enabled=enabled, threshold=threshold, rearm_threshold=rearm)
+
+
+def evidence_file_name(variable_name: str, timestamp_ms: int | None, content_type: str) -> str:
+    """Single-segment MQTT file name for a triggered evidence frame (safe for `send_file`)."""
+    safe_var = _UNSAFE_SEGMENT.sub("-", variable_name).strip("-.") or SCORE_NAME
+    safe_var = safe_var.replace("..", "-")
+    ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+    ext = "png" if "png" in content_type.lower() else "jpg"
+    return f"evidence-{safe_var}-{ts}.{ext}"
+
+
+class EvidenceGate:
+    """Per-stream hysteresis gate for triggered evidence frames: emits once on crossing above
+    `threshold`, then suppresses further emissions for that stream until score drops below
+    `rearm_threshold`."""
+
+    def __init__(self, config: EvidenceConfig | None = None) -> None:
+        self._config = config or EvidenceConfig()
+        self._tripped: set[str] = set()
+
+    @property
+    def config(self) -> EvidenceConfig:
+        return self._config
+
+    def configure(self, config: EvidenceConfig) -> None:
+        self._config = config
+        if not config.enabled:
+            self._tripped.clear()
+
+    def should_emit(self, stream: str, score: float) -> bool:
+        if not self._config.enabled:
+            return False
+        if stream not in self._tripped:
+            if score >= self._config.threshold:
+                if len(self._tripped) >= MAX_STREAMS:
+                    self._tripped.pop()
+                self._tripped.add(stream)
+                return True
+            return False
+        if score < self._config.rearm_threshold:
+            self._tripped.discard(stream)
+        return False
