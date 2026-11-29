@@ -81,9 +81,11 @@ class Classifier:
         variables = score_variables(twin)
         ev_cfg = evidence_config(twin)
         with self.lock:
+            was_enabled = self.evidence.config.enabled
             self.router.update(variables)
             self.variable = variables[0].id if variables else None
             self.evidence.configure(ev_cfg)
+            self.evidence.retain(self.router.active_streams())
         if not variables:
             log.warning("twin: no corrosion_score variable: frames are not scored")
         else:
@@ -91,10 +93,12 @@ class Classifier:
             log.info("twin: sending corrosion scores to %d variable(s) (%s)", len(variables), desc)
         if ev_cfg.enabled:
             log.info(
-                "twin: evidence frame export enabled (threshold=%.2f, rearm=%.2f)",
+                "twin: evidence frame export enabled (threshold=%.4f, rearm=%.4f)",
                 ev_cfg.threshold,
                 ev_cfg.rearm_threshold,
             )
+        elif was_enabled:
+            log.info("twin: evidence frame export disabled")
 
     def on_frame(self, frame: Frame) -> None:
         """MQTT thread: keep the latest frame per stream; the inference thread scores fairly."""
@@ -123,15 +127,27 @@ class Classifier:
             return
         self.scored += 1
         with self.lock:
-            emit_evidence = self.evidence.should_emit(stream, score)
+            emit_evidence = self.router.is_bound(stream) and self.evidence.should_emit(
+                stream, score
+            )
+            seq = self.evidence_sent + 1
         if emit_evidence:
-            name = evidence_file_name(target.name, frame.timestamp, frame.content_type)
+            name = evidence_file_name(
+                target.name, frame.timestamp, frame.content_type, seq=seq
+            )
             try:
-                if self.client.send_file(
+                sent = self.client.send_file(
                     name=name,
                     data=frame.data,
                     content_type=frame.content_type,
-                ):
+                )
+            except Exception as error:
+                log.warning("evidence frame not sent: %s", type(error).__name__)
+            else:
+                if sent:
+                    with self.lock:
+                        if self.router.is_bound(stream):
+                            self.evidence.mark_emitted(stream)
                     self.evidence_sent += 1
                     log.info(
                         "evidence frame sent: %s (score=%.4f, total=%d)",
@@ -139,8 +155,8 @@ class Classifier:
                         score,
                         self.evidence_sent,
                     )
-            except Exception as error:
-                log.warning("evidence frame not sent: %s", type(error).__name__)
+                else:
+                    log.warning("evidence frame not sent: publish refused or disconnected")
         if self.scored == 1 or self.scored % LOG_EVERY == 0:
             log.info(
                 "scored %d frames (latest %s -> %s; %d replaced while busy, %d failed)",

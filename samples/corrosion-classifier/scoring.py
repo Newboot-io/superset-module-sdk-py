@@ -45,7 +45,15 @@ EVIDENCE_THRESHOLD_KEY = "evidenceThreshold"
 EVIDENCE_REARM_KEY = "evidenceRearmThreshold"
 DEFAULT_EVIDENCE_THRESHOLD = 0.85
 DEFAULT_EVIDENCE_REARM = 0.30
+MAX_EVIDENCE_VAR_CHARS = 128
+MAX_TIMESTAMP_MS = 9_999_999_999_999
 _UNSAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
+_IMAGE_EXTENSIONS: dict[str, str] = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
 
 # The model's input: a square RGB image, scaled to [-1, 1] (SigLIP's preprocessor: rescale by
 # 1/255, then mean 0.5 and std 0.5 per channel, after a bicubic resize).
@@ -120,10 +128,18 @@ class StreamRouter:
 
     def update(self, outputs: tuple[ScoreVariable, ...]) -> None:
         self._outputs = outputs
-        valid_ids = {item.id for item in outputs}
+        by_id = {item.id: item for item in outputs}
         self._bindings = {
-            stream: target for stream, target in self._bindings.items() if target.id in valid_ids
+            stream: by_id[target.id]
+            for stream, target in self._bindings.items()
+            if target.id in by_id
         }
+
+    def active_streams(self) -> set[str]:
+        return set(self._bindings)
+
+    def is_bound(self, stream: str) -> bool:
+        return stream in self._bindings
 
     def resolve(self, stream: str) -> ScoreVariable | None:
         existing = self._bindings.get(stream)
@@ -221,7 +237,10 @@ class EvidenceConfig:
 def _unit_float(value: object, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return default
     if not math.isfinite(parsed) or not MIN_SCORE <= parsed <= MAX_SCORE:
         return default
     return parsed
@@ -237,23 +256,39 @@ def evidence_config(twin: Mapping[str, Any]) -> EvidenceConfig:
     return EvidenceConfig(enabled=enabled, threshold=threshold, rearm_threshold=rearm)
 
 
-def evidence_file_name(variable_name: str, timestamp_ms: int | None, content_type: str) -> str:
-    """Single-segment MQTT file name for a triggered evidence frame (safe for `send_file`)."""
-    safe_var = _UNSAFE_SEGMENT.sub("-", variable_name).strip("-.") or SCORE_NAME
-    safe_var = safe_var.replace("..", "-")
-    ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
-    ext = "png" if "png" in content_type.lower() else "jpg"
-    return f"evidence-{safe_var}-{ts}.{ext}"
+def evidence_file_name(
+    variable_name: str,
+    timestamp_ms: int | None,
+    content_type: str,
+    *,
+    seq: int | None = None,
+) -> str:
+    """Single-segment MQTT file name for a triggered evidence frame (guaranteed <= 200 bytes
+    and safe for `ModuleClient.send_file`)."""
+    safe_var = _UNSAFE_SEGMENT.sub("-", variable_name).strip("-.").replace("..", "-")
+    safe_var = safe_var[:MAX_EVIDENCE_VAR_CHARS].strip("-.") or SCORE_NAME
+    if (
+        isinstance(timestamp_ms, int)
+        and not isinstance(timestamp_ms, bool)
+        and 0 <= timestamp_ms <= MAX_TIMESTAMP_MS
+    ):
+        ts = timestamp_ms
+    else:
+        ts = int(time.time() * 1000)
+    mime = content_type.split(";", 1)[0].strip().lower()
+    ext = _IMAGE_EXTENSIONS.get(mime, "bin")
+    suffix = f"-{seq}" if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else ""
+    return f"evidence-{safe_var}-{ts}{suffix}.{ext}"
 
 
 class EvidenceGate:
-    """Per-stream hysteresis gate for triggered evidence frames: emits once on crossing above
-    `threshold`, then suppresses further emissions for that stream until score drops below
-    `rearm_threshold`."""
+    """Per-stream hysteresis gate for triggered evidence frames: checks whether a frame should
+    trigger an upload (`should_emit`) and commits the tripped state only after upload succeeds
+    (`mark_emitted`), so transient broker errors never permanently drop incident evidence."""
 
     def __init__(self, config: EvidenceConfig | None = None) -> None:
         self._config = config or EvidenceConfig()
-        self._tripped: set[str] = set()
+        self._tripped: dict[str, None] = {}
 
     @property
     def config(self) -> EvidenceConfig:
@@ -264,16 +299,26 @@ class EvidenceGate:
         if not config.enabled:
             self._tripped.clear()
 
+    def retain(self, active_streams: set[str]) -> None:
+        """Drop tripped state for streams no longer bound after a twin reload."""
+        self._tripped = {s: None for s in self._tripped if s in active_streams}
+
     def should_emit(self, stream: str, score: float) -> bool:
         if not self._config.enabled:
             return False
         if stream not in self._tripped:
-            if score >= self._config.threshold:
-                if len(self._tripped) >= MAX_STREAMS:
-                    self._tripped.pop()
-                self._tripped.add(stream)
-                return True
-            return False
-        if score < self._config.rearm_threshold:
-            self._tripped.discard(stream)
+            return score >= self._config.threshold
+        rearm = self._config.rearm_threshold
+        if score < rearm or (rearm == MIN_SCORE < self._config.threshold and score <= MIN_SCORE):
+            self._tripped.pop(stream, None)
         return False
+
+    def mark_emitted(self, stream: str) -> None:
+        """Commit tripped state after `send_file()` succeeds (no-op if disabled concurrently)."""
+        if not self._config.enabled:
+            return
+        if stream in self._tripped:
+            return
+        if len(self._tripped) >= MAX_STREAMS:
+            self._tripped.pop(next(iter(self._tripped)), None)
+        self._tripped[stream] = None
