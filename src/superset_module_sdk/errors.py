@@ -27,3 +27,9 @@ class TelemetryError(SdkError):
 
 class FrameError(SdkError):
     """An image frame or its metadata is not valid and was not sent."""
+
+
+class CommandError(SdkError):
+    """A command handler cannot be registered (on_command), or a handler answers with an error
+    code: raise CommandError("camera_offline") and the reply is {"error": "camera_offline"}. A code
+    is 1 to 64 letters, digits, `_` or `-`; any other message answers "command_failed"."""

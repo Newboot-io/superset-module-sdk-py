@@ -29,6 +29,10 @@ MAX_TTL_MS = 30_000
 RELOAD = "reload"
 INVALID_PAYLOAD = "invalid_payload"
 RELOAD_FAILED = "reload_failed"
+# The answers of a command a module registers with on_command when it has no result to give.
+COMMAND_FAILED = "command_failed"
+BUSY = "busy"
+RESULT_TOO_LARGE = "result_too_large"
 
 
 def now_ms() -> int:
@@ -59,6 +63,43 @@ def timestamp_ms(value: object) -> int | None:
     if is_int(value) and isinstance(value, int) and 0 <= value <= MAX_TIMESTAMP_MS:
         return value
     return None
+
+
+MAX_RESULT_DEPTH = 64
+
+
+def portable(value: object, depth: int = 0) -> Any:
+    """A plain copy of a command result that every party parses back the same: None, booleans,
+    numbers finite as doubles, strings that are UTF-8, and lists and objects (string keys) of
+    these, nested at most MAX_RESULT_DEPTH deep. Tuples become lists. Raises ValueError otherwise;
+    a subclass's own methods are never called."""
+    if depth > MAX_RESULT_DEPTH:
+        raise ValueError("result is nested too deep")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int | float):
+        number = int.__int__(value) if isinstance(value, int) else float.__float__(value)
+        if not is_scalar(number):
+            raise ValueError("result number is not finite as a double")
+        return number
+    if isinstance(value, str):
+        text = str.__str__(value)
+        text.encode("utf-8")  # a lone surrogate raises UnicodeEncodeError, a ValueError
+        return text
+    if isinstance(value, list):
+        return [portable(item, depth + 1) for item in list.__iter__(value)]
+    if isinstance(value, tuple):
+        return [portable(item, depth + 1) for item in tuple.__iter__(value)]
+    if isinstance(value, dict):
+        copy = {}
+        for key, item in dict.items(value):
+            if not isinstance(key, str):
+                raise ValueError("result object key is not a string")
+            copy[portable(key, depth + 1)] = portable(item, depth + 1)
+        return copy
+    raise ValueError("result is not a JSON value")
 
 
 def valid_value(value: object) -> bool:
@@ -220,12 +261,14 @@ def parse_frame(
 
 @dataclass(frozen=True)
 class Command:
-    """A command addressed to this module and on time."""
+    """A command addressed to this module and on time: its `name`, `correlation_id`,
+    `expires_at_ms` (epoch milliseconds: no reply is sent after it) and `payload` (any JSON value,
+    None when absent or null; left out of repr, so logging a command never dumps it)."""
 
     name: str
     correlation_id: str
     expires_at_ms: int
-    payload: Any
+    payload: Any = field(repr=False)
     reply_topic: str
 
 

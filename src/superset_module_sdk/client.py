@@ -1,9 +1,10 @@
-"""ModuleClient: the module twin, secrets, telemetry and image frames out and in, and the reload
-command."""
+"""ModuleClient: the module twin, secrets, telemetry and image frames out and in, the reload
+command and the module's own commands."""
 
 from __future__ import annotations
 
 import logging
+import re
 import socket
 import ssl
 import threading
@@ -23,13 +24,17 @@ from ._secret import read_secret, secret_names
 from ._threads import deep_stack
 from ._threads import start_thread as _start_thread
 from .config import ModuleConfig
-from .errors import FrameError, SdkError, SecretError, TelemetryError, TwinError
+from .errors import CommandError, FrameError, SdkError, SecretError, TelemetryError, TwinError
 from .flow import Flow, FlowOperation
 from .messages import (
+    BUSY,
+    COMMAND_FAILED,
     INVALID_PAYLOAD,
     MAX_FRAME_BYTES,
+    MAX_MESSAGE_BYTES,
     RELOAD,
     RELOAD_FAILED,
+    RESULT_TOO_LARGE,
     Command,
     Frame,
     Telemetry,
@@ -38,6 +43,7 @@ from .messages import (
     parse_command,
     parse_frame,
     parse_telemetry,
+    portable,
     reply_payload,
     telemetry_payload,
 )
@@ -55,10 +61,15 @@ RECONNECT_AFTER_S = 5
 # Frames handed to paho but not yet written to the socket. paho queues QoS 0 packets without a
 # bound while a connection stalls, so past this many send_frame drops the new frame.
 MAX_FRAMES_IN_FLIGHT = 2
+# Commands of on_command handlers running at once; one more is answered "busy".
+MAX_COMMANDS_IN_FLIGHT = 4
+# The error code a handler may answer with (CommandError).
+ERROR_CODE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 TelemetryHandler = Callable[[Telemetry], None]
 FrameHandler = Callable[[Frame], None]
 TwinHandler = Callable[[ModuleTwin], None]
+CommandHandler = Callable[[Command], Any]
 
 
 class ModuleClient:
@@ -75,6 +86,8 @@ class ModuleClient:
         self._telemetry_handlers: list[TelemetryHandler] = []
         self._frame_handlers: list[FrameHandler] = []
         self._twin_handlers: list[TwinHandler] = []
+        self._command_handlers: dict[str, CommandHandler] = {}
+        self._commands_in_flight = threading.BoundedSemaphore(MAX_COMMANDS_IN_FLIGHT)
         self._reloading = threading.Lock()
         self._closing = False
         self._closed = False
@@ -262,6 +275,19 @@ class ModuleClient:
         """Call `handler` with the twin fetched again when the superset sends `reload`."""
         self._twin_handlers.append(handler)
 
+    def on_command(self, name: str, handler: CommandHandler) -> None:
+        """Answer the command `name` with `handler`, called on its own thread with the Command
+        (name, payload, correlation id). Its return value, any JSON value, is the reply's result
+        ({} for None); raising CommandError("<code>") answers {"error": "<code>"}, any other
+        exception "command_failed", a reply over 8 KiB "result_too_large", and a command arriving
+        while MAX_COMMANDS_IN_FLIGHT run "busy". Raises CommandError for `reload` (the SDK's), an
+        invalid name or a name already registered."""
+        if not valid_segment(name) or name == RELOAD:
+            raise CommandError("command name is not valid")
+        if name in self._command_handlers:
+            raise CommandError(f"command {name} already has a handler")
+        self._command_handlers[name] = handler
+
     def close(self) -> None:
         """Disconnect and stop the background loop. The client cannot connect again."""
         self._closing = True
@@ -394,13 +420,25 @@ class ModuleClient:
         if not topic.startswith(self._command_prefix):
             return
         command = parse_command(topic, payload, retain, self.config.target)
-        # Only reload is handled in this version: other commands get no answer.
-        if command is None or command.name != RELOAD:
+        if command is None:
             return
-        if not isinstance(command.payload, dict):
-            self._reply(command, {"error": INVALID_PAYLOAD})
+        if command.name == RELOAD:
+            if not isinstance(command.payload, dict):
+                self._reply(command, {"error": INVALID_PAYLOAD})
+                return
+            _start_thread(lambda: self._reload(command))
             return
-        _start_thread(lambda: self._reload(command))
+        command_handler = self._command_handlers.get(command.name)
+        if command_handler is None:
+            return  # a command this module does not handle gets no answer
+        if not self._commands_in_flight.acquire(blocking=False):
+            self._reply(command, {"error": BUSY})
+            return
+        try:
+            _start_thread(lambda: self._run_command(command, command_handler))
+        except RuntimeError:  # no thread to run it on: free the slot, the module is busy
+            self._commands_in_flight.release()
+            self._reply(command, {"error": BUSY})
 
     def _handle_frame(
         self, topic: str, payload: bytes, retain: bool, properties: Properties | None
@@ -444,10 +482,49 @@ class ModuleClient:
                     return
             self._reply(command, {"result": {"reloaded": True}})
 
+    def _run_command(self, command: Command, handler: CommandHandler) -> None:
+        try:
+            self._reply(command, self._answer(command, handler))
+        finally:
+            self._commands_in_flight.release()
+
+    def _answer(self, command: Command, handler: CommandHandler) -> dict[str, Any]:
+        try:
+            result = handler(command)
+        except CommandError as error:
+            return {"error": self._error_code(command, error)}
+        except BaseException as error:  # its message may hold values: type only
+            log.error("command %s handler failed: %s", command.name, type(error).__name__)
+            return {"error": COMMAND_FAILED}
+        try:
+            return {"result": portable({} if result is None else result)}
+        except Exception as error:  # not portable, or changed while copied: type only
+            log.error(
+                "command %s result is not a portable JSON value: %s",
+                command.name,
+                type(error).__name__,
+            )
+            return {"error": COMMAND_FAILED}
+
+    @staticmethod
+    def _error_code(command: Command, error: CommandError) -> str:
+        try:
+            code = str(error)
+        except Exception:  # a subclass whose message cannot be read
+            code = ""
+        if ERROR_CODE.fullmatch(code):
+            return code
+        log.error("command %s: its CommandError holds no valid code", command.name)
+        return COMMAND_FAILED
+
     def _reply(self, command: Command, answer: dict[str, Any]) -> None:
         if now_ms() >= command.expires_at_ms:
             return  # nobody waits for a late answer
         if not self.is_connected():
             return  # never queued for later
         body = reply_payload(command, self.config.target, answer)
+        # The SDK's own bound, the same as a command's: the platform would relay more.
+        if len(body.encode()) > MAX_MESSAGE_BYTES:
+            log.error("command %s result is over %d bytes", command.name, MAX_MESSAGE_BYTES)
+            body = reply_payload(command, self.config.target, {"error": RESULT_TOO_LARGE})
         self._client.publish(command.reply_topic, body, qos=0, retain=False)

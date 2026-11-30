@@ -10,13 +10,14 @@ for you, so a module can:
 - **send and receive image frames** with the modules the Superset forwards frames between, on the
   cluster only,
 - follow **twin changes**: the built-in answer to the Superset's `reload` command,
+- answer its **own commands** (`getStatus`, custom commands) with a handler,
 - report its **activity**: the [flow metrics](#flow-metrics) the Newboot console reads.
 
 Sister libraries with the same API shape and the same wire behaviour:
 [superset-module-sdk-ts](https://github.com/Newboot-io/superset-module-sdk-ts) (TypeScript) and
 [superset-module-sdk-rs](https://github.com/Newboot-io/superset-module-sdk-rs) (Rust). Image
-frames (`send_frame`, `on_frame`) are in this SDK only as of 0.2.0; the TypeScript and Rust SDKs
-follow later, with the same rules (see
+frames (`send_frame`, `on_frame`, 0.2.0) and module commands (`on_command`, 0.3.0) are in this SDK
+only for now; the TypeScript and Rust SDKs follow later, with the same rules (see
 [newboot-mq#387](https://github.com/Newboot-io/newboot-mq/issues/387)).
 
 ## Requirements
@@ -31,7 +32,7 @@ follow later, with the same rules (see
 The package is installed from GitHub for now; package registries come later.
 
 ```sh
-pip install "superset-module-sdk @ git+https://github.com/Newboot-io/superset-module-sdk-py@v0.2.0"
+pip install "superset-module-sdk @ git+https://github.com/Newboot-io/superset-module-sdk-py@v0.3.0"
 ```
 
 Import it as `superset_module_sdk`.
@@ -95,6 +96,7 @@ Errors, all exported from `superset_module_sdk`:
 | `TwinError` | No twin is configured, or a twin fetch or its answer fails. |
 | `TelemetryError` | A telemetry message breaks the payload rules. |
 | `FrameError` | An image frame or its metadata breaks the rules of `send_frame`, or is too large. |
+| `CommandError` | `on_command` gets `reload`, an invalid name or a name already registered; a command handler raises it to answer with an error code. |
 
 No other exception escapes the public API (catch `SdkError` for all of them). No error message ever
 contains a secret's value or the content of a secret file.
@@ -297,6 +299,45 @@ Adds a handler (several run in registration order) called with the freshly fetch
 Superset sends `reload`. A handler that raises is logged by error type only, the handlers after it
 are skipped, and the reload answers `reload_failed`.
 
+### `on_command(name: str, handler: Callable[[Command], Any]) -> None`
+
+Answers the command `name` (one handler per name; `reload` stays the SDK's) with `handler`, called
+on its own thread with the `Command`: `name`, `payload` (any JSON value, `None` when absent or null),
+`correlation_id` and `expires_at_ms` (epoch milliseconds: no reply is sent after it, so a slow
+handler can give up). The Superset relays only the commands the module's model declares (a DTDL
+`Command` with its delivery), so declare `name` there too. The reply follows the
+[command rules](#commands):
+
+| The handler | The reply |
+| --- | --- |
+| returns a portable JSON value | `{"result": <value>}`, `{}` for `None` |
+| raises `CommandError("<code>")`, a code of 1 to 64 ASCII letters, digits, `_` or `-` | `{"error": "<code>"}` |
+| raises a `CommandError` whose message is no such code, or anything else | `{"error": "command_failed"}`, logged by error type only |
+| returns what is not portable JSON | `{"error": "command_failed"}` |
+| returns a result whose reply is over 8 KiB | `{"error": "result_too_large"}` |
+
+A portable JSON value is what every party parses back the same: `None`, booleans, numbers finite
+as doubles, strings that are valid UTF-8, and lists, tuples and objects with string keys of these,
+nested at most 64 deep. The SDK sends a plain copy of it, never calling a subclass's own methods.
+8 KiB is the SDK's bound, the same as a command's; the Superset would relay more.
+
+The Superset logs an error code: make codes fixed identifiers (`camera_offline`), never values.
+A handler may run more than once for one request (a retry, two pods during a rolling update), so
+keep handlers that change something idempotent. At most `MAX_COMMANDS_IN_FLIGHT` (4) handlers run
+at once: a command arriving meanwhile is answered `{"error": "busy"}` at once. A slow handler holds
+its slot even after the command expired, so keep handlers short.
+
+```python
+from superset_module_sdk import Command, CommandError
+
+def status(request: Command) -> dict:
+    if camera is None:
+        raise CommandError("not_started")
+    return {"state": camera.state, "framesPublished": camera.frames}
+
+client.on_command("getStatus", status)
+```
+
 ### `close() -> None`
 
 Disconnects and stops the background thread. The client cannot connect again.
@@ -330,7 +371,7 @@ when it restarts; the console reads rates over 2 minutes, which handle resets. A
 `enqueue` means the local MQTT client took the message, not that the broker or the cloud received
 it.
 
-## Reload behaviour
+## Commands
 
 When the twin or its linked variables change in the console, the Superset sends the `reload`
 command to the module. The SDK answers it for you:
@@ -346,8 +387,9 @@ command to the module. The SDK answers it for you:
    hold exactly `correlationId`, `target` and `result` or `error`. A reply is sent only while the
    client is connected and subscribed, and never after the command expired; it is never queued.
 
-Other commands (`getValue`, custom commands) are not handled in this version: the SDK ignores them
-and sends no answer.
+A command registered with `on_command` follows the same rules 1 and 4, then runs its handler as
+described under `on_command` in the [API reference](#api-reference). A command
+the module registers no handler for (`getValue`, say) is ignored and gets no answer.
 
 ## Security notes
 
@@ -389,7 +431,8 @@ ruff check . && ruff format --check .
 The end-to-end test builds `examples/minimal`, starts a throwaway CA, an MQTT broker with a
 default-deny access list and a module twin server on an internal Docker network, runs the module
 the way the Superset does (uid 10001, read-only root, no capabilities) and checks telemetry,
-health endpoints, flow metrics, reload answers and failures, ignored commands, dropped inputs and secret
+health endpoints, flow metrics, reload answers and failures, a module command's answer, ignored
+commands, dropped inputs and secret
 handling. It needs Docker only, and removes everything it creates:
 
 ```sh

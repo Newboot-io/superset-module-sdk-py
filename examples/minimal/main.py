@@ -1,5 +1,6 @@
 """A minimal Superset module: sends one reading per variable of its module twin every few seconds,
-logs its linked inputs by name, follows twin changes, and serves /healthz, /readyz and /metrics."""
+logs its linked inputs by name, follows twin changes, answers a getStatus command, and serves
+/healthz, /readyz and /metrics."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from typing import Any
 
 from superset_module_sdk import (
     METRICS_CONTENT_TYPE,
+    Command,
     ModuleClient,
     ModuleTwin,
     SdkError,
@@ -62,6 +64,11 @@ def on_input(telemetry: Telemetry) -> None:
     log.info("input: %s (%s)", telemetry.variable_id, telemetry.name)
 
 
+def status(_request: Command) -> dict[str, Any]:
+    """The answer to getStatus: what an operator needs, never a value or a secret."""
+    return {"connected": client.is_connected(), "variables": len(variables)}
+
+
 def read_sensor(_variable_id: str) -> float:
     """Read your machine or sensor here."""
     return round(20 + random.random() * 5, 2)
@@ -96,6 +103,7 @@ def main() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     client.on_telemetry(on_input)
     client.on_twin_change(follow)
+    client.on_command("getStatus", status)
     if client.config.twin is not None:
         threading.Thread(target=load_twin, daemon=True).start()
     else:
