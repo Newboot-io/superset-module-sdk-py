@@ -361,3 +361,30 @@ def test_a_thread_that_cannot_start_frees_its_slot_and_answers_busy(
         ask(sdk, "get", f"t-{index}")
     assert [a["error"] for a in answers(fake)] == ["busy"] * (MAX_COMMANDS_IN_FLIGHT + 1)
     assert sdk._commands_in_flight.acquire(blocking=False)
+
+
+def test_nested_nulls_and_booleans_keep_their_types(sdk: ModuleClient, fake: FakeMqtt) -> None:
+    sdk.on_command("getStatus", lambda _request: {"lastError": None, "running": True, "frames": 1})
+    ask(sdk, "getStatus", "types")
+    result = answers(fake)[0]["result"]
+    assert result == {"lastError": None, "running": True, "frames": 1}
+    assert type(result["running"]) is bool and type(result["frames"]) is int
+
+
+@pytest.mark.parametrize(("depth", "sent"), [(64, True), (65, False)])
+def test_the_depth_bound_is_exact(
+    sdk: ModuleClient, fake: FakeMqtt, depth: int, sent: bool
+) -> None:
+    sdk.on_command("deep", lambda _request: nested(depth))
+    ask(sdk, "deep", "d")
+    assert ("result" in answers(fake)[0]) is sent
+
+
+def test_a_list_subclass_is_copied_without_its_iterator(sdk: ModuleClient, fake: FakeMqtt) -> None:
+    class LeakyList(list):  # type: ignore[type-arg]
+        def __iter__(self) -> Any:
+            raise KeyError("secret=hunter2")
+
+    sdk.on_command("get", lambda _request: LeakyList([1, "a"]))
+    ask(sdk, "get", "list")
+    assert answers(fake)[0]["result"] == [1, "a"]
