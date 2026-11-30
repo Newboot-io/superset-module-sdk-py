@@ -43,6 +43,7 @@ from .messages import (
     parse_command,
     parse_frame,
     parse_telemetry,
+    portable,
     reply_payload,
     telemetry_payload,
 )
@@ -483,33 +484,43 @@ class ModuleClient:
 
     def _run_command(self, command: Command, handler: CommandHandler) -> None:
         try:
-            try:
-                result = handler(command)
-            except CommandError as error:
-                code = str(error)
-                self._reply(
-                    command, {"error": code if ERROR_CODE.fullmatch(code) else COMMAND_FAILED}
-                )
-                return
-            except Exception as error:  # its message may hold values: type only
-                log.error("command %s handler failed: %s", command.name, type(error).__name__)
-                self._reply(command, {"error": COMMAND_FAILED})
-                return
-            self._reply(command, {"result": {} if result is None else result})
+            self._reply(command, self._answer(command, handler))
         finally:
             self._commands_in_flight.release()
+
+    def _answer(self, command: Command, handler: CommandHandler) -> dict[str, Any]:
+        try:
+            result = handler(command)
+        except CommandError as error:
+            return {"error": self._error_code(command, error)}
+        except BaseException as error:  # its message may hold values: type only
+            log.error("command %s handler failed: %s", command.name, type(error).__name__)
+            return {"error": COMMAND_FAILED}
+        try:
+            return {"result": portable({} if result is None else result)}
+        except (ValueError, TypeError) as error:
+            log.error("command %s result is not a portable JSON value: %s", command.name, error)
+            return {"error": COMMAND_FAILED}
+
+    @staticmethod
+    def _error_code(command: Command, error: CommandError) -> str:
+        try:
+            code = str(error)
+        except Exception:  # a subclass whose message cannot be read
+            code = ""
+        if ERROR_CODE.fullmatch(code):
+            return code
+        log.error("command %s: its CommandError holds no valid code", command.name)
+        return COMMAND_FAILED
 
     def _reply(self, command: Command, answer: dict[str, Any]) -> None:
         if now_ms() >= command.expires_at_ms:
             return  # nobody waits for a late answer
         if not self.is_connected():
             return  # never queued for later
-        try:
-            body = reply_payload(command, self.config.target, answer)
-        except (TypeError, ValueError, RecursionError) as error:  # a result that is no JSON value
-            log.error("command %s result is not JSON: %s", command.name, type(error).__name__)
-            body = reply_payload(command, self.config.target, {"error": COMMAND_FAILED})
-        if len(body.encode()) > MAX_MESSAGE_BYTES:  # the edge broker drops it on the way out
+        body = reply_payload(command, self.config.target, answer)
+        # The SDK's own bound, the same as a command's: the platform would relay more.
+        if len(body.encode()) > MAX_MESSAGE_BYTES:
             log.error("command %s result is over %d bytes", command.name, MAX_MESSAGE_BYTES)
             body = reply_payload(command, self.config.target, {"error": RESULT_TOO_LARGE})
         self._client.publish(command.reply_topic, body, qos=0, retain=False)

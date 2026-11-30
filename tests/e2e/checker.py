@@ -276,7 +276,8 @@ check(answer and answer.get("result") == {"reloaded": True}, f"reload after junk
 # The example's own command (on_command) is answered with its handler's result.
 answer = reply_to(command("getStatus", "get-status", {}))
 check(
-    answer and answer.get("result", {}).get("connected") is True
+    answer
+    and answer.get("result", {}).get("connected") is True
     and isinstance(answer["result"].get("variables"), int),
     f"getStatus answered by the module's handler: {answer}",
 )

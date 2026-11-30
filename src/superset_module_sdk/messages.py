@@ -65,6 +65,42 @@ def timestamp_ms(value: object) -> int | None:
     return None
 
 
+MAX_RESULT_DEPTH = 64
+
+
+def portable(value: object, depth: int = 0) -> Any:
+    """A plain copy of a command result that every party parses back the same: None, booleans,
+    numbers finite as doubles, strings that are UTF-8, and lists and objects (string keys) of
+    these, nested at most MAX_RESULT_DEPTH deep. Tuples become lists. Raises ValueError otherwise;
+    a subclass's own methods are never called."""
+    if depth > MAX_RESULT_DEPTH:
+        raise ValueError("result is nested too deep")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int | float):
+        if not is_scalar(value):
+            raise ValueError("result number is not finite as a double")
+        return int.__int__(value) if isinstance(value, int) else float.__float__(value)
+    if isinstance(value, str):
+        text = str.__str__(value)
+        text.encode("utf-8")  # a lone surrogate raises UnicodeEncodeError, a ValueError
+        return text
+    if isinstance(value, list):
+        return [portable(item, depth + 1) for item in list.__iter__(value)]
+    if isinstance(value, tuple):
+        return [portable(item, depth + 1) for item in tuple.__iter__(value)]
+    if isinstance(value, dict):
+        copy = {}
+        for key, item in dict.items(value):
+            if not isinstance(key, str):
+                raise ValueError("result object key is not a string")
+            copy[portable(key, depth + 1)] = portable(item, depth + 1)
+        return copy
+    raise ValueError("result is not a JSON value")
+
+
 def valid_value(value: object) -> bool:
     """A scalar, or an array of scalars (no objects, no nested arrays, no NaN or infinity)."""
     return is_scalar(value) or (isinstance(value, list) and all(map(is_scalar, value)))
@@ -224,12 +260,14 @@ def parse_frame(
 
 @dataclass(frozen=True)
 class Command:
-    """A command addressed to this module and on time."""
+    """A command addressed to this module and on time: its `name`, `correlation_id`,
+    `expires_at_ms` (epoch milliseconds: no reply is sent after it) and `payload` (any JSON value,
+    None when absent or null; left out of repr, so logging a command never dumps it)."""
 
     name: str
     correlation_id: str
     expires_at_ms: int
-    payload: Any
+    payload: Any = field(repr=False)
     reply_topic: str
 
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "superset-module-sdk"
 version = "0.3.0"
-description = "Write modules for a Newboot Superset: module twin, secrets, telemetry, frames and reload."
+description = "Write modules for a Newboot Superset: module twin, secrets, telemetry, frames, reload and module commands."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

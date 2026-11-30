@@ -302,19 +302,30 @@ are skipped, and the reload answers `reload_failed`.
 ### `on_command(name: str, handler: Callable[[Command], Any]) -> None`
 
 Answers the command `name` (one handler per name; `reload` stays the SDK's) with `handler`, called
-on its own thread with the `Command`: `name`, `payload` (any JSON value) and `correlation_id`. The
-reply follows the [command rules](#commands):
+on its own thread with the `Command`: `name`, `payload` (any JSON value, `None` when absent or null),
+`correlation_id` and `expires_at_ms` (epoch milliseconds: no reply is sent after it, so a slow
+handler can give up). The Superset relays only the commands the module's model declares (a DTDL
+`Command` with its delivery), so declare `name` there too. The reply follows the
+[command rules](#commands):
 
 | The handler | The reply |
 | --- | --- |
-| returns a JSON value | `{"result": <value>}`, `{}` for `None` |
-| raises `CommandError("<code>")`, a code of 1 to 64 letters, digits, `_` or `-` | `{"error": "<code>"}` |
-| raises anything else, or returns what is not JSON (NaN, a set) | `{"error": "command_failed"}`, logged by error type only |
+| returns a portable JSON value | `{"result": <value>}`, `{}` for `None` |
+| raises `CommandError("<code>")`, a code of 1 to 64 ASCII letters, digits, `_` or `-` | `{"error": "<code>"}` |
+| raises a `CommandError` whose message is no such code, or anything else | `{"error": "command_failed"}`, logged by error type only |
+| returns what is not portable JSON | `{"error": "command_failed"}` |
 | returns a result whose reply is over 8 KiB | `{"error": "result_too_large"}` |
 
-At most `MAX_COMMANDS_IN_FLIGHT` (4) handlers run at once: a command arriving meanwhile is answered
-`{"error": "busy"}`. A slow handler holds its slot even after the command expired (a late result is
-not sent), so keep handlers short.
+A portable JSON value is what every party parses back the same: `None`, booleans, numbers finite
+as doubles, strings that are valid UTF-8, and lists, tuples and objects with string keys of these,
+nested at most 64 deep. The SDK sends a plain copy of it, never calling a subclass's own methods.
+8 KiB is the SDK's bound, the same as a command's; the Superset would relay more.
+
+The Superset logs an error code: make codes fixed identifiers (`camera_offline`), never values.
+A handler may run more than once for one request (a retry, two pods during a rolling update), so
+keep handlers that change something idempotent. At most `MAX_COMMANDS_IN_FLIGHT` (4) handlers run
+at once: a command arriving meanwhile is answered `{"error": "busy"}` at once. A slow handler holds
+its slot even after the command expired, so keep handlers short.
 
 ```python
 from superset_module_sdk import Command, CommandError

@@ -85,18 +85,19 @@ def test_none_answers_an_empty_result(sdk: ModuleClient, fake: FakeMqtt) -> None
     assert answers(fake)[0]["result"] == {}
 
 
-def test_a_command_error_answers_its_code(sdk: ModuleClient, fake: FakeMqtt) -> None:
+@pytest.mark.parametrize("code", ["camera_offline", "camera-offline", "A1", "x" * 64])
+def test_a_command_error_answers_its_code(sdk: ModuleClient, fake: FakeMqtt, code: str) -> None:
     def offline(_request: Command) -> None:
-        raise CommandError("camera_offline")
+        raise CommandError(code)
 
     sdk.on_command("getStatus", offline)
     ask(sdk, "getStatus", "c")
-    assert answers(fake) == [{"correlationId": "c", "error": "camera_offline", "target": SCOPE}]
+    assert answers(fake) == [{"correlationId": "c", "error": code, "target": SCOPE}]
 
 
 @pytest.mark.parametrize("message", ["", "has space", "x" * 65, "a/b", "é"])
 def test_a_command_error_that_is_no_code_answers_command_failed(
-    sdk: ModuleClient, fake: FakeMqtt, message: str
+    sdk: ModuleClient, fake: FakeMqtt, caplog: pytest.LogCaptureFixture, message: str
 ) -> None:
     def refuse(_request: Command) -> None:
         raise CommandError(message)
@@ -104,6 +105,33 @@ def test_a_command_error_that_is_no_code_answers_command_failed(
     sdk.on_command("getStatus", refuse)
     ask(sdk, "getStatus", "c")
     assert answers(fake)[0]["error"] == "command_failed"
+    assert caplog.messages == ["command getStatus: its CommandError holds no valid code"]
+
+
+def test_a_command_error_whose_message_cannot_be_read(sdk: ModuleClient, fake: FakeMqtt) -> None:
+    class Unreadable(CommandError):
+        def __str__(self) -> str:
+            raise KeyError("secret=hunter2")
+
+    def refuse(_request: Command) -> None:
+        raise Unreadable()
+
+    sdk.on_command("getStatus", refuse)
+    ask(sdk, "getStatus", "u")
+    assert answers(fake)[0]["error"] == "command_failed"
+
+
+@pytest.mark.parametrize("raised", [SystemExit(1), KeyboardInterrupt(), GeneratorExit()])
+def test_any_base_exception_answers_command_failed(
+    sdk: ModuleClient, fake: FakeMqtt, raised: BaseException
+) -> None:
+    def leave(_request: Command) -> None:
+        raise raised
+
+    sdk.on_command("leave", leave)
+    ask(sdk, "leave", "l")
+    assert answers(fake)[0]["error"] == "command_failed"
+    assert sdk._commands_in_flight.acquire(blocking=False)
 
 
 def test_a_failing_handler_answers_command_failed_and_logs_its_type_only(
@@ -119,13 +147,75 @@ def test_a_failing_handler_answers_command_failed_and_logs_its_type_only(
     assert "hunter2" not in caplog.text
 
 
-@pytest.mark.parametrize("result", [float("nan"), {"set": {1}}, object()])
-def test_a_result_that_is_no_json_answers_command_failed(
+class LeakyDict(dict):  # type: ignore[type-arg]
+    def items(self) -> Any:
+        raise KeyError("secret=hunter2")
+
+    def __iter__(self) -> Any:
+        raise KeyError("secret=hunter2")
+
+
+def nested(depth: int) -> Any:
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        float("nan"),
+        float("inf"),
+        10**400,
+        "\ud800",
+        {"k": "\udcff"},
+        {"\ud800": 1},
+        {1: "a"},
+        {"set": {1}},
+        object(),
+        nested(66),
+        b"bytes",
+    ],
+)
+def test_a_result_that_is_no_portable_json_answers_command_failed(
     sdk: ModuleClient, fake: FakeMqtt, result: Any
 ) -> None:
     sdk.on_command("get", lambda _request: result)
     ask(sdk, "get", "j")
     assert answers(fake)[0]["error"] == "command_failed"
+
+
+def test_a_dict_subclass_is_copied_without_calling_its_methods(
+    sdk: ModuleClient, fake: FakeMqtt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    leaky = LeakyDict(state="running")
+    sdk.on_command("get", lambda _request: leaky)
+    ask(sdk, "get", "leaky")
+    assert answers(fake)[0]["result"] == {"state": "running"}
+    assert "hunter2" not in capsys.readouterr().err
+
+
+def test_tuples_and_int_subclasses_become_plain_json(sdk: ModuleClient, fake: FakeMqtt) -> None:
+    import enum
+
+    class Level(enum.IntEnum):
+        HIGH = 3
+
+    sdk.on_command("get", lambda _request: {"levels": (Level.HIGH, 2.5), "deep": nested(63)})
+    ask(sdk, "get", "plain")
+    assert answers(fake)[0]["result"] == {"levels": [3, 2.5], "deep": nested(63)}
+
+
+def test_the_size_check_counts_the_bytes_sent(sdk: ModuleClient, fake: FakeMqtt) -> None:
+    sdk.on_command("get", lambda _request: "é" * 1400)
+    ask(sdk, "get", "accents")
+    assert answers(fake)[0]["error"] == "result_too_large"
+
+
+def test_the_payload_stays_out_of_repr() -> None:
+    request = Command("getStatus", "c", 1, {"password": "hunter2"}, "t")
+    assert "hunter2" not in repr(request)
 
 
 def test_a_result_over_the_message_limit_answers_result_too_large(
@@ -134,7 +224,6 @@ def test_a_result_over_the_message_limit_answers_result_too_large(
     sdk.on_command("get", lambda _request: "x" * MAX_MESSAGE_BYTES)
     ask(sdk, "get", "big")
     assert answers(fake)[0]["error"] == "result_too_large"
-    assert len(fake.published[0][1]["error"]) < MAX_MESSAGE_BYTES
 
 
 def test_a_result_at_the_limit_is_sent(sdk: ModuleClient, fake: FakeMqtt) -> None:
@@ -205,13 +294,14 @@ def test_commands_run_on_their_own_thread_and_busy_past_the_bound(
         ask(sdk, "slow", f"s-{index}")
     for _ in range(MAX_COMMANDS_IN_FLIGHT):
         assert started.acquire(timeout=5)
+    started_busy = time.monotonic()
     ask(sdk, "slow", "one-more")
+    assert time.monotonic() - started_busy < 0.1, "busy is answered at once, never waited for"
     assert answers(fake) == [{"correlationId": "one-more", "error": "busy", "target": SCOPE}]
     assert loop not in threads
     release.set()
-    end = time.monotonic() + 5
-    while len(fake.published) < MAX_COMMANDS_IN_FLIGHT + 1 and time.monotonic() < end:
-        time.sleep(0.01)
+    for thread in threads:
+        thread.join(5)
     assert sorted(a.get("result", a.get("error")) for a in answers(fake)) == ["busy"] + ["done"] * 4
     ask(sdk, "slow", "after")
     assert started.acquire(timeout=5)

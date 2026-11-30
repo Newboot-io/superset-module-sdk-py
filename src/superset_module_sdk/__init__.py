@@ -2,7 +2,7 @@
 frames, answer the superset's reload command and the module's own commands, with the flow metrics
 the Newboot console reads."""
 
-from .client import ModuleClient
+from .client import MAX_COMMANDS_IN_FLIGHT, ModuleClient
 from .config import ModuleConfig, MqttSettings, Target, TwinSettings
 from .errors import (
     CommandError,
@@ -28,6 +28,7 @@ __all__ = [
     "FlowOperation",
     "Frame",
     "FrameError",
+    "MAX_COMMANDS_IN_FLIGHT",
     "METRICS_CONTENT_TYPE",
     "ModuleClient",
     "ModuleConfig",
