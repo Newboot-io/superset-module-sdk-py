@@ -29,6 +29,10 @@ MAX_TTL_MS = 30_000
 RELOAD = "reload"
 INVALID_PAYLOAD = "invalid_payload"
 RELOAD_FAILED = "reload_failed"
+# The answers of a command a module registers with on_command when it has no result to give.
+COMMAND_FAILED = "command_failed"
+BUSY = "busy"
+RESULT_TOO_LARGE = "result_too_large"
 
 
 def now_ms() -> int:

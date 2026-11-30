@@ -1,10 +1,11 @@
 """Superset module SDK: fetch the module twin, read secrets, send and receive telemetry and image
-frames, and answer the superset's reload command, with the flow metrics the Newboot console
-reads."""
+frames, answer the superset's reload command and the module's own commands, with the flow metrics
+the Newboot console reads."""
 
 from .client import ModuleClient
 from .config import ModuleConfig, MqttSettings, Target, TwinSettings
 from .errors import (
+    CommandError,
     ConfigError,
     FrameError,
     SdkError,
@@ -14,12 +15,14 @@ from .errors import (
     UnsupportedModeError,
 )
 from .flow import METRICS_CONTENT_TYPE, Flow, FlowOperation
-from .messages import Frame, Telemetry
+from .messages import Command, Frame, Telemetry
 from .twin import ModuleTwin
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
+    "Command",
+    "CommandError",
     "ConfigError",
     "Flow",
     "FlowOperation",

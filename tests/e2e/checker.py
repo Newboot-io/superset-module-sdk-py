@@ -273,7 +273,15 @@ for raw in ("5", "[1]", "null", "not json", '"text"'):
 answer = reply_to(command("reload", "after-junk", {}))
 check(answer and answer.get("result") == {"reloaded": True}, f"reload after junk: {answer}")
 
-# Commands this SDK version does not handle get no answer; neither do misaddressed, late,
+# The example's own command (on_command) is answered with its handler's result.
+answer = reply_to(command("getStatus", "get-status", {}))
+check(
+    answer and answer.get("result", {}).get("connected") is True
+    and isinstance(answer["result"].get("variables"), int),
+    f"getStatus answered by the module's handler: {answer}",
+)
+
+# Commands the module does not handle get no answer; neither do misaddressed, late,
 # retained or oversized reloads.
 command("getValue", "get-value", {"variableId": UPSTREAM_VARIABLE})
 command("ping", "unknown-command", {})
