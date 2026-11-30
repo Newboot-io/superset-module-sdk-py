@@ -80,9 +80,10 @@ def portable(value: object, depth: int = 0) -> Any:
     if isinstance(value, bool):
         return bool(value)
     if isinstance(value, int | float):
-        if not is_scalar(value):
+        number = int.__int__(value) if isinstance(value, int) else float.__float__(value)
+        if not is_scalar(number):
             raise ValueError("result number is not finite as a double")
-        return int.__int__(value) if isinstance(value, int) else float.__float__(value)
+        return number
     if isinstance(value, str):
         text = str.__str__(value)
         text.encode("utf-8")  # a lone surrogate raises UnicodeEncodeError, a ValueError

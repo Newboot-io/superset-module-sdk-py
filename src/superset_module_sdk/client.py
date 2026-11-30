@@ -498,8 +498,12 @@ class ModuleClient:
             return {"error": COMMAND_FAILED}
         try:
             return {"result": portable({} if result is None else result)}
-        except (ValueError, TypeError) as error:
-            log.error("command %s result is not a portable JSON value: %s", command.name, error)
+        except Exception as error:  # not portable, or changed while copied: type only
+            log.error(
+                "command %s result is not a portable JSON value: %s",
+                command.name,
+                type(error).__name__,
+            )
             return {"error": COMMAND_FAILED}
 
     @staticmethod

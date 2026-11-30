@@ -196,6 +196,35 @@ def test_a_dict_subclass_is_copied_without_calling_its_methods(
     assert "hunter2" not in capsys.readouterr().err
 
 
+def test_an_int_subclass_is_copied_without_its_float(
+    sdk: ModuleClient, fake: FakeMqtt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class LeakyInt(int):
+        def __float__(self) -> float:
+            raise KeyError("secret=hunter2")
+
+    sdk.on_command("int", lambda _request: {"n": LeakyInt(3)})
+    ask(sdk, "int", "i")
+    assert answers(fake)[0]["result"] == {"n": 3}
+    assert "hunter2" not in capsys.readouterr().err
+
+
+def test_a_result_that_fails_while_copied_answers_command_failed(
+    sdk: ModuleClient,
+    fake: FakeMqtt,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def changed_meanwhile(_value: Any) -> Any:
+        raise RuntimeError("dictionary changed size during iteration: secret=hunter2")
+
+    monkeypatch.setattr(client_module, "portable", changed_meanwhile)
+    sdk.on_command("live", lambda _request: {"a": 1})
+    ask(sdk, "live", "l")
+    assert answers(fake)[0]["error"] == "command_failed"
+    assert caplog.messages == ["command live result is not a portable JSON value: RuntimeError"]
+
+
 def test_tuples_and_int_subclasses_become_plain_json(sdk: ModuleClient, fake: FakeMqtt) -> None:
     import enum
 
