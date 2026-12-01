@@ -29,7 +29,8 @@ EVENT_ID_SEPARATOR = "|"
 MS_PER_S = 1000
 
 SCORE_NAME = "corrosion_score"
-SCORE_PREFIX = f"{SCORE_NAME}_"
+SCORE_NAMES = (SCORE_NAME, "defect_score")
+SCORE_PREFIXES = tuple(f"{name}_" for name in SCORE_NAMES)
 MIN_SCORE = 0.0
 MAX_SCORE = 1.0
 
@@ -214,7 +215,7 @@ def read_settings(twin: Mapping[str, Any]) -> Settings:
 
 
 def is_score_name(name: str | None) -> bool:
-    return name is not None and (name == SCORE_NAME or name.startswith(SCORE_PREFIX))
+    return name is not None and (name in SCORE_NAMES or name.startswith(SCORE_PREFIXES))
 
 
 def score_sample(*, name: str | None, timestamp_ms: int, value: object) -> Sample | None:

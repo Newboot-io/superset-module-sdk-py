@@ -5,6 +5,7 @@ string value, `inspection_report`."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import queue
@@ -12,6 +13,7 @@ import signal
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 
@@ -39,9 +41,10 @@ from reporting import (
     read_report_settings,
 )
 from window_rule import (
-    SCORE_PREFIX,
+    SCORE_PREFIXES,
     Decision,
     Incident,
+    Mode,
     Rules,
     StreamState,
     observe,
@@ -80,6 +83,7 @@ VARIABLES_KEY = "variables"
 NAME_KEY = "name"
 BUSY = "model busy"  # Generation.error of an incident reported without waiting for the model
 STREAM_LIMIT = "stream limit"
+LIVE_STATUS_ENV = "INSPECTION_LIVE_STATUS"
 
 logging.basicConfig(format="%(message)s", level=logging.INFO, stream=sys.stderr)
 log = logging.getLogger("inspection-report")
@@ -122,12 +126,15 @@ class ReportRouter:
         if existing is not None:
             return existing
         taken = set(self._bindings.values())
-        if score_name is not None and score_name.startswith(SCORE_PREFIX):
-            expected = f"{REPORT_PREFIX}{score_name[len(SCORE_PREFIX) :]}"
-            for variable_id, name in self._outputs:
-                if name == expected and variable_id not in taken:
-                    self._bindings[stream] = variable_id
-                    return variable_id
+        if score_name is not None:
+            for prefix in SCORE_PREFIXES:
+                if score_name.startswith(prefix):
+                    expected = f"{REPORT_PREFIX}{score_name[len(prefix) :]}"
+                    for variable_id, name in self._outputs:
+                        if name == expected and variable_id not in taken:
+                            self._bindings[stream] = variable_id
+                            return variable_id
+                    break
         for variable_id, _ in self._outputs:
             if variable_id not in taken:
                 self._bindings[stream] = variable_id
@@ -139,17 +146,31 @@ class Inspector:
     """The module's state: the rule's state per score stream, the twin settings, 1-to-1 report
     routing, and the incidents waiting for the model."""
 
-    def __init__(self, *, client: ModuleClient, explainer: Explainer) -> None:
+    def __init__(
+        self,
+        *,
+        client: ModuleClient,
+        explainer: Explainer,
+        emit_live_status: bool | None = None,
+    ) -> None:
         self.client = client
         self.explainer = explainer
+        self.emit_live_status = (
+            os.environ.get(LIVE_STATUS_ENV, "").strip().lower() in ("1", "true", "yes")
+            if emit_live_status is None
+            else emit_live_status
+        )
         self.ignored = 0
+        self.latest_reports: dict[str, dict[str, Any]] = {}
+        self.latest_scores: dict[str, tuple[float, int, bool]] = {}
         self.lock = threading.Lock()
+        self._publish_lock = threading.Lock()
         self.pending: queue.Queue[tuple[Incident, str | None]] = queue.Queue(
             maxsize=MAX_PENDING_INCIDENTS
         )
         self.report_router = ReportRouter()
         self.report_settings = read_report_settings({})
-        self.report_variable: str | None = None
+        self.live_score_variable: str | None = None
         self.rules = Rules()
         self.streams: dict[str, StreamState] = {}
 
@@ -160,10 +181,11 @@ class Inspector:
         for field in (*settings.defaulted, *report_settings.defaulted):
             log.info("twin: %s missing or invalid, using the default", field)
         variables = report_variables(twin)
+        live_var = live_score_variable(twin)
         with self.lock:
             self.report_settings = report_settings
             self.report_router.update(variables)
-            self.report_variable = variables[0][0] if variables else None
+            self.live_score_variable = live_var
             self.rules = settings.rules
         rules = settings.rules
         log.info(
@@ -205,10 +227,22 @@ class Inspector:
                 now_ms=received, rules=self.rules, sample=sample, state=state, stream=stream
             )
             self.streams[stream] = outcome.state
-        decision = outcome.decision
-        if decision in (Decision.STALE, Decision.FUTURE, Decision.OUT_OF_ORDER):
-            self._ignored(decision.value)
-        elif decision in (Decision.REARMED, Decision.SUPPRESSED):
+            decision = outcome.decision
+            if decision in (Decision.STALE, Decision.FUTURE, Decision.OUT_OF_ORDER):
+                self._ignored(decision.value)
+                return
+        if self.emit_live_status:
+            alert_active = outcome.state.mode == Mode.ACTIVE
+            with self.lock:
+                self.latest_scores[stream] = (sample.score, sample.timestamp_ms, alert_active)
+            self._emit_live(
+                score=sample.score,
+                score_name=telemetry.name,
+                stream=stream,
+                timestamp_ms=sample.timestamp_ms,
+                alert_active=alert_active,
+            )
+        if decision in (Decision.REARMED, Decision.SUPPRESSED):
             log.info("rule: %s on %s", decision.value, telemetry.variable_id)
         elif outcome.incident is not None:
             incident = outcome.incident
@@ -266,6 +300,7 @@ class Inspector:
         with self.lock:
             settings: ReportSettings = self.report_settings
             variable = self.report_router.resolve(score_name=score_name, stream=incident.stream)
+            live_var = self.live_score_variable
         if variable is None:
             return
         report = bounded_report(
@@ -275,11 +310,38 @@ class Inspector:
                 llm_model=LLM_MODEL, llm_runtime=LLM_RUNTIME, vision_model=settings.vision_model
             ),
         )
-        try:
-            sent = self.client.send_telemetry(variable, report)
-        except TelemetryError as error:  # names the field, never the value
-            log.error("incident %s: report refused: %s", incident.event_id, error)
-            return
+        parsed = json.loads(report)
+        evidence_meta = self._evidence_blob_meta(incident)
+        if evidence_meta:
+            parsed.update(evidence_meta)
+        legacy_combined = self.emit_live_status and live_var is None
+        with self._publish_lock:
+            if legacy_combined:
+                with self.lock:
+                    latest = self.latest_scores.get(incident.stream)
+                if latest is not None:
+                    score_val, ts_ms, alert_active = latest
+                    candidate = self._combine(parsed, score_val, ts_ms, alert_active)
+                else:
+                    candidate = json.dumps(
+                        parsed, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+                    )
+            else:
+                candidate = (
+                    json.dumps(parsed, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                    if evidence_meta
+                    else report
+                )
+            # Never exceed the SDK telemetry payload ceiling after enriching bounded_report().
+            payload = candidate if len(candidate.encode("utf-8")) <= 8000 else report
+            try:
+                sent = self.client.send_telemetry(variable, payload)
+            except TelemetryError as error:  # names the field, never the value
+                log.error("incident %s: report refused: %s", incident.event_id, error)
+                return
+            if sent and legacy_combined and payload == candidate:
+                with self.lock:
+                    self.latest_reports[incident.stream] = parsed
         file_sent = False
         if sent and hasattr(self.client, "send_file"):
             try:
@@ -293,16 +355,95 @@ class Inspector:
         log.info(
             "incident %s: report of %d bytes %s in %.1f s (to %s, file=%s)",
             incident.event_id,
-            len(report),
+            len(payload),
             "sent" if sent else "dropped (not connected)",
             generation.seconds,
             variable,
             "sent" if file_sent else "skipped",
         )
 
+    def _evidence_blob_meta(self, incident: Incident) -> dict[str, Any]:
+        topic = incident.stream.split(STREAM_SEPARATOR, 1)[0]
+        parts = topic.strip("/").split("/")
+        source_module = parts[4] if len(parts) >= 5 else ""
+        cfg = getattr(self.client, "config", None)
+        cluster_id = (
+            getattr(cfg, "cluster_id", "")
+            or getattr(getattr(cfg, "target", None), "cluster_id", "")
+            or (source_module.rsplit("-s-", 1)[0] if "-s-" in source_module else "")
+        )
+        if (
+            not cluster_id
+            or not source_module
+            or ".." in cluster_id
+            or ".." in source_module
+            or "/" in cluster_id
+            or "/" in source_module
+        ):
+            return {}
+        peak_ts = incident.fired_ms
+        if incident.evidence:
+            peak_ts = max(incident.evidence, key=lambda s: (s.score, s.timestamp_ms)).timestamp_ms
+        dt = datetime.fromtimestamp(peak_ts / MS_PER_S, tz=timezone.utc)
+        return {
+            "evidenceBlobPrefix": f"{cluster_id}/{source_module}/{dt:%Y/%m/%d/%H}/",
+            "evidenceTimestampMs": peak_ts,
+        }
+
+    @staticmethod
+    def _combine(
+        report_obj: dict[str, Any] | None,
+        score: float,
+        timestamp_ms: int,
+        alert_active: bool,
+    ) -> str:
+        merged: dict[str, Any] = dict(report_obj) if report_obj else {}
+        merged["score"] = round(score, 4)
+        merged["scorePct"] = round(score * 100.0, 2)
+        merged["scoreTimestampMs"] = timestamp_ms
+        merged["alertActive"] = alert_active
+        return json.dumps(merged, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+    def _emit_live(
+        self,
+        *,
+        score: float,
+        score_name: str | None,
+        stream: str,
+        timestamp_ms: int,
+        alert_active: bool,
+    ) -> None:
+        with self._publish_lock:
+            with self.lock:
+                live_var = self.live_score_variable
+                report_var = self.report_router.resolve(score_name=score_name, stream=stream)
+                latest_report = self.latest_reports.get(stream)
+            if live_var is not None:
+                payload = self._combine(None, score, timestamp_ms, alert_active)
+                target_var = live_var
+            elif report_var is not None:
+                payload = self._combine(latest_report, score, timestamp_ms, alert_active)
+                target_var = report_var
+            else:
+                return
+            try:
+                self.client.send_telemetry(target_var, payload)
+            except TelemetryError as error:
+                log.error("live status refused: %s", error)
+
     def run(self) -> None:
         while True:
             self.report_next(WAIT_FOR_INCIDENT_S)
+
+
+def live_score_variable(twin: ModuleTwin) -> str | None:
+    variables = twin.get(VARIABLES_KEY)
+    if not isinstance(variables, dict):
+        return None
+    for vid, entry in variables.items():
+        if isinstance(entry, dict) and entry.get(NAME_KEY) == "live_score":
+            return str(vid)
+    return None
 
 
 def is_report_name(name: object) -> bool:
@@ -325,12 +466,6 @@ def report_variables(twin: ModuleTwin) -> tuple[tuple[str, str], ...]:
             found.append((str(variable_id), name))
     found.sort(key=lambda item: (item[1], item[0]))
     return tuple(found[:MAX_STREAMS])
-
-
-def report_variable(twin: ModuleTwin) -> str | None:
-    """The id of the first `inspection_report` variable in the twin, or None."""
-    variables = report_variables(twin)
-    return variables[0][0] if variables else None
 
 
 def busy_generation() -> Generation:

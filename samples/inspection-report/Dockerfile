@@ -28,7 +28,7 @@ WORKDIR /module
 COPY samples/inspection-report/window_rule.py samples/inspection-report/reporting.py samples/inspection-report/llama_server.py samples/inspection-report/inspection_report.py ./
 # The base image points its own entrypoint at 0.0.0.0:8080; the module starts llama-server on
 # 127.0.0.1:8081 itself, and its health check (Docker's, unused by Kubernetes) is dropped.
-ENV LLAMA_ARG_HOST=127.0.0.1 LLAMA_ARG_PORT=8081 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/python PYTHONUNBUFFERED=1
+ENV INSPECTION_LIVE_STATUS=1 LLAMA_ARG_HOST=127.0.0.1 LLAMA_ARG_PORT=8081 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/python PYTHONUNBUFFERED=1
 HEALTHCHECK NONE
 # The superset runs a module as uid 10001 on a read-only file system.
 USER 10001
